@@ -1964,9 +1964,6 @@ func main() {
 		if res.queryStrategyFromConfig && queryStrategy != "" {
 			log.Println("xray-json: the config sets its own dns.queryStrategy, -dns-query-strategy is ignored")
 		}
-		if err := checkGeoAssets(res.assetFiles); err != nil {
-			log.Fatalf("xray-json: %v", err)
-		}
 		// Only a summary: the config itself carries keys and passwords.
 		balancers := "no"
 		if res.balancers > 0 {
@@ -2149,6 +2146,20 @@ func main() {
 		}
 	} else {
 		log.Fatal("No configuration provided. Use -link (vless/trojan/hysteria2), -wg (for WireGuard file), wg-* flags, -local-socks5 or -xray-json.")
+	}
+
+	// Drop geo entries naming categories the installed geo files lack, so one such rule doesn't
+	// keep the whole config from loading. Nothing changes when every category is there.
+	jsonConfig, geoReport, err := applyGeoFilter(jsonConfig, geoFileCodes)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, w := range geoReport.warnings() {
+		log.Println(w)
+	}
+	// The one machine-readable line for the app.
+	if line := geoReport.appLine(); line != "" {
+		log.Println(line)
 	}
 
 	// Load config using serial.LoadJSONConfig (requires io.Reader)

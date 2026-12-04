@@ -448,15 +448,12 @@ func TestXrayJSONFiles(t *testing.T) {
 		})
 	}
 
-	// An inline certificate stays; ext: with a bare file name is listed as an asset.
+	// An inline certificate stays; ext: with a bare file name is fine.
 	cfg := remnawaveConfig()
 	ss := cfg["outbounds"].([]any)[1].(map[string]any)["streamSettings"].(map[string]any)
 	ss["tlsSettings"] = map[string]any{"certificates": []any{map[string]any{"certificate": []any{"-----BEGIN CERTIFICATE-----"}, "usage": "verify"}}}
 	cfg["routing"].(map[string]any)["rules"].([]any)[2].(map[string]any)["domain"] = []any{"ext:custom.dat:ads"}
-	_, res := prepare(t, cfg, baseXrayJSONOptions())
-	if want := []string{"custom.dat", "geoip.dat", "geosite.dat"}; !reflect.DeepEqual(res.assetFiles, want) {
-		t.Errorf("assetFiles = %v, want %v", res.assetFiles, want)
-	}
+	prepare(t, cfg, baseXrayJSONOptions())
 }
 
 func TestXrayJSONStrippedRuleParts(t *testing.T) {
@@ -632,10 +629,14 @@ func TestXrayJSONLoadsInXray(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := checkGeoAssets(res.assetFiles); err != nil {
+	jsonConfig, report, err := applyGeoFilter(res.config, geoFileCodes)
+	if err != nil {
 		t.Fatal(err)
 	}
-	config, err := serial.LoadJSONConfig(bytes.NewReader(res.config))
+	if !report.empty() || !bytes.Equal(jsonConfig, res.config) {
+		t.Errorf("geo filter changed a config whose categories are all there: %v", report.appLine())
+	}
+	config, err := serial.LoadJSONConfig(bytes.NewReader(jsonConfig))
 	if err != nil {
 		t.Fatalf("LoadJSONConfig: %v", err)
 	}
@@ -677,11 +678,16 @@ func TestXrayJSONLoadsInXray(t *testing.T) {
 	}
 }
 
-func TestCheckGeoAssetsMissing(t *testing.T) {
+func TestGeoFilterMissingFiles(t *testing.T) {
 	t.Setenv("XRAY_LOCATION_ASSET", t.TempDir())
-	err := checkGeoAssets([]string{"geoip.dat", "geosite.dat"})
+	cfg := remnawaveConfig()
+	before := toJSONValue(t, cfg)
+	_, err := filterGeoConfig(cfg, geoFileCodes)
 	if err == nil || !strings.Contains(err.Error(), "geo files are missing: geoip.dat, geosite.dat") {
 		t.Errorf("error = %v", err)
+	}
+	if !reflect.DeepEqual(toJSONValue(t, cfg), before) {
+		t.Error("entries dropped although the files are missing")
 	}
 }
 
@@ -734,7 +740,7 @@ func TestBuildTestConfig(t *testing.T) {
 	proxy["mux"] = map[string]any{"enabled": true, "concurrency": 8}
 	proxy["streamSettings"].(map[string]any)["sockopt"] = map[string]any{"dialerProxy": "direct"}
 
-	xcfg, assets, err := buildTestConfig(cfg, opts)
+	xcfg, err := buildTestConfig(cfg, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -751,12 +757,9 @@ func TestBuildTestConfig(t *testing.T) {
 	if dns := xcfg["dns"].(map[string]any); len(dns["servers"].([]any)) != 2 || dns["queryStrategy"] != "UseIPv4" {
 		t.Errorf("dns = %v, want the config's", dns)
 	}
-	if !reflect.DeepEqual(assets, []string{"geosite.dat"}) {
-		t.Errorf("assets = %v", assets)
-	}
 
 	delete(cfg, "dns")
-	xcfg, _, err = buildTestConfig(cfg, opts)
+	xcfg, err = buildTestConfig(cfg, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -765,14 +768,14 @@ func TestBuildTestConfig(t *testing.T) {
 	}
 
 	proxy["streamSettings"].(map[string]any)["tlsSettings"] = map[string]any{"certificates": []any{map[string]any{"keyFile": "/x"}}}
-	if _, _, err := buildTestConfig(cfg, opts); err == nil || !strings.Contains(err.Error(), "keyFile") {
+	if _, err := buildTestConfig(cfg, opts); err == nil || !strings.Contains(err.Error(), "keyFile") {
 		t.Errorf("error = %v, want keyFile rejected", err)
 	}
 }
 
 func TestBuildTestConfigLoadsInXray(t *testing.T) {
 	writeGeoFiles(t)
-	xcfg, _, err := buildTestConfig(remnawaveConfig(), linkTestOptions{dns: []string{"8.8.8.8"}})
+	xcfg, err := buildTestConfig(remnawaveConfig(), linkTestOptions{dns: []string{"8.8.8.8"}})
 	if err != nil {
 		t.Fatal(err)
 	}

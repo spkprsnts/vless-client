@@ -182,8 +182,13 @@ func testLink(ctx context.Context, link string, opts linkTestOptions) (time.Dura
 // measureConfig starts a throwaway Xray instance from xcfg (an Xray JSON config without "log";
 // its first outbound gets all traffic) and times one HTTP request to opts.url through it, from
 // sending the request to receiving the response status. Errors building the instance are
-// prefixed with invalid.
+// prefixed with invalid. Geo entries naming missing categories are dropped (filterGeoConfig).
 func measureConfig(ctx context.Context, xcfg map[string]any, opts linkTestOptions, invalid string) (d time.Duration, err error) {
+	// Entries naming missing geo categories are dropped quietly: each check has its own result
+	// line, and the server is measured all the same.
+	if _, err := filterGeoConfig(xcfg, geoFileCodes); err != nil {
+		return 0, err
+	}
 	xcfg["log"] = map[string]any{"loglevel": "none", "access": "none"}
 	jsonConfig, err := json.Marshal(xcfg)
 	if err != nil {

@@ -308,6 +308,46 @@ automatically switches to `IPIfNonMatch` so domains get resolved for IP matching
   -route-block "geosite:category-ads-all"
 ```
 
+### Missing categories
+
+Geo file sets differ (runetfreedom, roscomvpn, v2fly, Loyalsoldier, ...), and Xray refuses a whole config when
+one entry names a category the installed file doesn't have. So before the config is loaded (in every mode,
+for `-route-direct`/`-route-block`/`-route-dpi` as well as for a [`-xray-json`](#ready-made-xray-config)
+config's rules and `dns`), vless-client drops the `geosite:`, `geoip:` and `ext:<file>:` entries whose
+category isn't in the file, and starts with the rest:
+
+- the entry is removed from its list; the other entries keep their order;
+- a routing rule whose `domain` or `ip` list (or `source`/`sourceIP`/`localIP`) is left empty is removed
+  entirely, even if it has other conditions (`port`, `network`, `inboundTag`, ...). Xray ANDs a rule's
+  conditions, so keeping it without that condition would match far more than intended. Rules without such
+  lists aren't touched;
+- a `dns.servers` entry whose `domains` is left empty is removed; an emptied `expectIPs`/`expectedIPs` is
+  removed from the server, which stays (and then accepts any answer), as is an emptied `unexpectedIPs`;
+  plain server strings aren't touched;
+- a `dns.hosts` key naming a missing category is removed.
+
+Codes are compared as Xray compares them (`geosite:RU@cn` and `geoip:!ru` name `RU`). The files are
+streamed for their category codes only, once per run. A geo file that doesn't exist at all, or can't be
+read, is still a startup error: nothing is dropped then. With every category present, the config is left
+exactly as it was.
+
+What was dropped is logged, one line per file for people:
+
+```
+geo: geosite.dat has no category-gov-ru, foo: dropped from 3 rules (2 rules removed)
+```
+
+and exactly one line per run for the app, only when something was dropped:
+
+```
+geo: missing geoip:bar,geosite:category-gov-ru,geosite:foo
+```
+
+Its entries are lower case, `geosite:<code>`, `geoip:<code>` or `ext:<file>:<code>` (without `@attr` or
+`!`), sorted, comma-separated without spaces, each listed once. Both lines go to the log (stderr) like
+everything else, after the usual timestamp. `-test-links` and `-test-configs` drop missing categories from
+each check's instance quietly and measure it anyway.
+
 ### DPI bypass route
 
 `-dpi-socks host:port` (or `dpi_socks`) sends the entries in `-route-dpi` (`route_dpi`, same syntax as
@@ -464,7 +504,9 @@ with `AsIs` the `ip` entries of `-route-dpi` match only connections to a literal
 `masterKeyLog`, and `script` (Lua scripts, which Xray loads from local files; a routing script would
 also bypass the DNS hijack and DPI rules). `ext:<file>:<code>` references in rules and `dns` must name a
 bare file in the assets directory, without `/`, `\` or `..`. If the rules or `dns` use `geosite:`, `geoip:`
-or `ext:` and the files aren't found, startup fails with an error naming the missing files.
+or `ext:` and the files aren't found, startup fails with an error naming the missing files. Entries naming
+a category the installed file lacks are dropped instead, with the rules and DNS servers they leave empty,
+and reported in a `geo: missing ...` line; see [Missing categories](#missing-categories).
 
 Xray matches config keys case-insensitively (`"API"` is `"api"`), and so does all of the above.
 
@@ -509,7 +551,8 @@ of a `vless`, `vmess`, `trojan`, `shadowsocks`, `hysteria`, `wireguard`, `socks`
 the outbounds it's dialed through (`sockopt.dialerProxy`, or `proxySettings.tag`). The throwaway instance
 has only those outbounds, no routing, and the config's `dns` (or `-dns` without one). Mux is always off,
 `-fragment` isn't added, and file references are refused as above. `-test-url`, `-test-timeout`,
-`-test-concurrency`, `-dns`, `-dns-query-strategy` and `-assets-path` work as with `-test-links`.
+`-test-concurrency`, `-dns`, `-dns-query-strategy` and `-assets-path` work as with `-test-links`. Missing
+geo categories in the config's `dns` are [dropped](#missing-categories) without a `geo: missing` line.
 
 ## Flags
 

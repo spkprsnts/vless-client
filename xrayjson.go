@@ -8,11 +8,9 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
-	"github.com/xtls/xray-core/common/platform/filesystem"
 	xjson "github.com/xtls/xray-core/infra/conf/json"
 )
 
@@ -78,7 +76,6 @@ type xrayJSONResult struct {
 	defaultTag string   // tag of the first outbound, which Xray uses by default
 	outbounds  int      // number of the config's own outbounds
 	balancers  int
-	assetFiles []string // geo files the rules and DNS refer to
 	warnings   []string // what was removed, by name only
 
 	dnsFromConfig           bool // the config has a "dns" section, so -dns was not used
@@ -435,7 +432,8 @@ func prepareXrayJSONConfig(raw []byte, opts xrayJSONOptions) (*xrayJSONResult, e
 	system["statsOutboundUplink"] = true
 	system["statsOutboundDownlink"] = true
 
-	// 11. Files.
+	// 11. Files. Which geo files exist and have which categories is up to filterGeoConfig, run on
+	// every config before it's loaded; here only ext: file names are checked.
 	if err := checkForbiddenKeys(cfg, ""); err != nil {
 		return nil, err
 	}
@@ -454,10 +452,6 @@ func prepareXrayJSONConfig(raw []byte, opts xrayJSONOptions) (*xrayJSONResult, e
 	if err := collectAssets(cfg["dns"], true, assets); err != nil {
 		return nil, err
 	}
-	for f := range assets {
-		res.assetFiles = append(res.assetFiles, f)
-	}
-	sort.Strings(res.assetFiles)
 
 	res.config, err = json.Marshal(cfg)
 	if err != nil {
@@ -745,21 +739,6 @@ func addAsset(s string, files map[string]bool) error {
 	return nil
 }
 
-// checkGeoAssets reports the geo files that Xray, looking where it looks for assets
-// (-assets-path), won't find.
-func checkGeoAssets(files []string) error {
-	var missing []string
-	for _, f := range files {
-		if _, err := filesystem.ResolveAsset(f); err != nil {
-			missing = append(missing, f)
-		}
-	}
-	if len(missing) > 0 {
-		return fmt.Errorf("the config uses geosite:/geoip:/ext: rules, but geo files are missing: %s (put them in the -assets-path directory)", strings.Join(missing, ", "))
-	}
-	return nil
-}
-
 // runConfigTests is the -test-configs mode: like runLinkTests, for a JSON array of Xray
 // configs, measuring each one's proxy outbound (see selectTestOutbounds).
 func runConfigTests(ctx context.Context, input io.Reader, concurrency int, opts linkTestOptions, debug bool) error {
@@ -790,25 +769,21 @@ func testConfig(ctx context.Context, c any, opts linkTestOptions) (time.Duration
 	if !ok {
 		return 0, fmt.Errorf("invalid config: not an object but %s", jsonKind(c))
 	}
-	xcfg, assets, err := buildTestConfig(cfg, opts)
+	xcfg, err := buildTestConfig(cfg, opts)
 	if err != nil {
 		return 0, fmt.Errorf("invalid config: %v", err)
-	}
-	if err := checkGeoAssets(assets); err != nil {
-		return 0, err
 	}
 	return measureConfig(ctx, xcfg, opts, "invalid config")
 }
 
-// buildTestConfig builds the instance config testConfig runs for cfg, and lists the geo files
-// its DNS needs.
-func buildTestConfig(cfg map[string]any, opts linkTestOptions) (map[string]any, []string, error) {
+// buildTestConfig builds the instance config testConfig runs for cfg.
+func buildTestConfig(cfg map[string]any, opts linkTestOptions) (map[string]any, error) {
 	if err := canonKeys(cfg, "outbounds", "dns", "fakeDns"); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	outbounds, err := selectTestOutbounds(cfg)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	for _, o := range outbounds {
 		ob := o.(map[string]any)
@@ -820,7 +795,7 @@ func buildTestConfig(cfg map[string]any, opts linkTestOptions) (map[string]any, 
 		}
 	}
 	if err := checkForbiddenKeys(outbounds, "outbounds"); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	xcfg := map[string]any{"outbounds": outbounds}
 	switch dns := cfg["dns"].(type) {
@@ -828,31 +803,26 @@ func buildTestConfig(cfg map[string]any, opts linkTestOptions) (map[string]any, 
 		xcfg["dns"] = buildDNS(opts.dns, opts.queryStrategy)
 	case map[string]any:
 		if err := canonKeys(dns, "queryStrategy"); err != nil {
-			return nil, nil, fmt.Errorf("dns: %v", err)
+			return nil, fmt.Errorf("dns: %v", err)
 		}
 		if _, ok := dns["queryStrategy"]; !ok && opts.queryStrategy != "" {
 			dns["queryStrategy"] = opts.queryStrategy
 		}
 		if err := checkForbiddenKeys(dns, "dns"); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		xcfg["dns"] = dns
 		if fake := cfg["fakeDns"]; fake != nil {
 			xcfg["fakeDns"] = fake
 		}
 	default:
-		return nil, nil, errors.New(`"dns" is not an object`)
+		return nil, errors.New(`"dns" is not an object`)
 	}
-	assets := map[string]bool{}
-	if err := collectAssets(xcfg["dns"], true, assets); err != nil {
-		return nil, nil, err
+	// ext: file names are checked here; categories by filterGeoConfig in measureConfig.
+	if err := collectAssets(xcfg["dns"], true, map[string]bool{}); err != nil {
+		return nil, err
 	}
-	var files []string
-	for f := range assets {
-		files = append(files, f)
-	}
-	sort.Strings(files)
-	return xcfg, files, nil
+	return xcfg, nil
 }
 
 // selectTestOutbounds picks the outbound -test-configs measures: the one tagged "proxy", or else
