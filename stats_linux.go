@@ -23,7 +23,9 @@ import (
 // Only processes with the same UID (i.e. the owning app) are allowed to connect.
 // Commands (sent as a single line): stats | status | check [n]
 // Each command returns a compact JSON line, then the connection is closed.
-func startStatsSocket(name string, server *core.Instance, outboundTags []string) {
+// outboundTags are the outbounds "stats" sums up; "check" works only when dualRoute is set
+// (a -xray-json config may bring a burstObservatory of its own, which is not ours to drive).
+func startStatsSocket(name string, server *core.Instance, outboundTags []string, dualRoute bool) {
 	if name == "" {
 		return
 	}
@@ -42,7 +44,7 @@ func startStatsSocket(name string, server *core.Instance, outboundTags []string)
 			if err != nil {
 				return
 			}
-			go serveStatsConn(conn, myUID, server, outboundTags)
+			go serveStatsConn(conn, myUID, server, outboundTags, dualRoute)
 		}
 	}()
 }
@@ -69,7 +71,7 @@ func peerUID(conn net.Conn) (uint32, bool) {
 	return uid, valid
 }
 
-func serveStatsConn(conn net.Conn, myUID uint32, server *core.Instance, outboundTags []string) {
+func serveStatsConn(conn net.Conn, myUID uint32, server *core.Instance, outboundTags []string, dualRoute bool) {
 	defer conn.Close()
 
 	uid, ok := peerUID(conn)
@@ -102,7 +104,7 @@ func serveStatsConn(conn net.Conn, myUID uint32, server *core.Instance, outbound
 				rounds = v
 			}
 		}
-		resp = socketCheckJSON(server, rounds)
+		resp = socketCheckJSON(server, rounds, dualRoute)
 	default:
 		resp = []byte(`{"error":"unknown command"}`)
 	}
@@ -187,10 +189,10 @@ func socketStatusJSON(server *core.Instance) []byte {
 	return b
 }
 
-func socketCheckJSON(server *core.Instance, n int) []byte {
+func socketCheckJSON(server *core.Instance, n int, dualRoute bool) []byte {
 	feat := server.GetFeature(extension.ObservatoryType())
 	obs, ok := feat.(extension.BurstObservatory)
-	if !ok {
+	if !ok || !dualRoute {
 		return []byte(`{"error":"not in dual-route mode"}`)
 	}
 	tags := []string{"local", "direct"}

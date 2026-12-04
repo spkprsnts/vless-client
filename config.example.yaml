@@ -6,7 +6,7 @@
 #
 # Only fill in the section for the mode you actually use; leave the rest blank
 # or delete it. Mode priority (same as flags): WireGuard flags > wg file >
-# VLESS link > standalone local_socks5.
+# VLESS link > standalone local_socks5. xray_json can't be combined with any of them.
 
 # --- Common (used in every mode) ---
 listen: "127.0.0.1:1080"       # SOCKS5 listen address, required
@@ -43,6 +43,13 @@ mux: 0                          # mux concurrency; 0 disables. Not applicable to
 
 # TLS cert pinning (all three protocols): use pinnedPeerCertSha256=<hex> in the link's
 # query string for self-signed certs. "allowInsecure"/"insecure" are no longer supported.
+
+# --- Mode: ready-made Xray config (e.g. one entry of a Remnawave/Marzban JSON subscription) ---
+# Its outbounds, routing, balancers, observatory and DNS are used as they are; its inbounds, log,
+# api, reverse and metrics are replaced or removed. Can't be combined with link, wg*, local_socks5,
+# local_address, direct_address or socks5_chain; route_direct, route_block, fragment, mux and
+# hc_* are ignored. See README, "Ready-made Xray config".
+xray_json: ""                   # path to a file with one JSON object
 
 # --- Mode: WireGuard (inline keys; takes priority over "wg" file below) ---
 wg_private_key: ""

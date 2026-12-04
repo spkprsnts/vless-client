@@ -13,6 +13,7 @@ Created as a companion tool for [WireTurn](https://github.com/spkprsnts/WireTurn
 - **XHTTP anti-DPI obfuscation** — padding randomization, HTTP method override and session placement, configured via the link
 - **WireGuard** tunnel — from a standard `.conf` file or individual CLI flags
 - **Standalone SOCKS5** upstream proxy mode
+- **Ready-made Xray config** (`-xray-json`) — run a client config from a Remnawave/Marzban JSON subscription nearly as is, with its own routing, balancers and DNS
 - **Dual-route** mode with automatic failover and load balancing
 - **VLESS/Trojan over SOCKS5** — chain the proxy link's own connection through a local SOCKS5 upstream (`-socks5-chain`)
 - **Geosite/geoip routing** — bypass or block traffic by domain/IP category before it reaches the tunnel
@@ -409,12 +410,114 @@ are dropped without output and the process exits.
 `-dns`, `-dns-query-strategy`, `-fragment` and `-assets-path` apply here too. Every other mode, routing
 and proxy flag is ignored, and Mux is always off so it doesn't skew the first connection's time.
 
+## Ready-made Xray config
+
+`-xray-json <file>` (or `xray_json` in the YAML config) runs a ready-made Xray client config: one JSON
+object, the same as an element of the array in a Remnawave/Marzban JSON subscription for Happ or v2rayNG.
+A UTF-8 BOM and comments are allowed; an array or anything else that isn't an object is an error.
+
+```bash
+./vless-client -xray-json profile.json -listen 127.0.0.1:1080 -http 127.0.0.1:1081 \
+  -assets-path /etc/xray/assets -stats-socket vless-client
+```
+
+The config comes from a subscription, so it's treated as untrusted. vless-client runs it nearly as is, but
+replaces its inbounds and service sections and refuses anything that would open ports, touch local files
+or change the process environment.
+
+**Taken from the config as is:** `outbounds` (in their order: the first one stays Xray's default),
+`routing` (rule order, port/network/protocol conditions, `domainStrategy`, balancers), `observatory` and
+`burstObservatory`, `dns`, `fakeDns`, `policy`, and each outbound's transport settings: `sockopt`,
+`finalmask`, `mux`.
+
+**Replaced:**
+
+- `inbounds` — dropped and replaced by the usual SOCKS5 inbound (tag `socks-in`) from `-listen` and, with
+  `-http`, the HTTP inbound (tag `http-in`), with `-proxy-user`/`-proxy-pass`. Sniffing adds `fakedns` when
+  `-fakedns` is set or the config uses FakeDNS itself.
+- `inboundTag` in rules (and in a `loopback` outbound's settings) — tags of the config's `socks`, `http`,
+  `mixed` and `tun` inbounds become `socks-in` (plus `http-in` with `-http`); tags of its other inbounds
+  (e.g. a `dokodemo-door` `dns-in`) are dropped from the list, and a rule left without any inbound tag is
+  removed.
+- `log` — replaced as in the other modes (`error`, or `debug` with `-debug`), never written to a file.
+- `stats` — enabled for the stats socket; `policy.system.statsOutboundUplink/Downlink` are set, the rest
+  of the config's `policy` is kept.
+
+**Added:** the DNS hijack rule (DNS sent through the SOCKS5 proxy is answered by Xray's resolver, see
+[DNS](#dns)) as the first rule, and with `-dpi-socks` the [DPI bypass route](#dpi-bypass-route) rules right
+after it. Their outbounds (`wt-dns-out`, `wt-block-out`, `wt-dpi-out`) go after the config's own. Startup
+fails if the config already has an outbound with one of these tags, if one of its balancer selectors
+would pick one up (selectors match tags by prefix, so even a selector `w` would), or if it uses `socks-in`
+or `http-in` for anything else (for example as `dns.tag`). The config's `domainStrategy` stays as it is, so
+with `AsIs` the `ip` entries of `-route-dpi` match only connections to a literal IP.
+
+**Removed:**
+
+- the `api`, `metrics` and `reverse` sections (they open ports and a control API on the device), `env`
+  (sets environment variables of the process), `geodata` (downloads files into the assets directory) and
+  the obsolete global `transport`;
+- `reverse` in VLESS outbounds (it lets the server open connections into the device) and `webhook` in
+  routing rules (it reports where connections go to an arbitrary URL);
+- unknown top-level keys such as Remnawave's `remarks`.
+
+**Rejected** (startup fails): `certificateFile`/`keyFile` (inline `certificate`/`key` are fine),
+`masterKeyLog`, and `script` (Lua scripts, which Xray loads from local files; a routing script would
+also bypass the DNS hijack and DPI rules). `ext:<file>:<code>` references in rules and `dns` must name a
+bare file in the assets directory, without `/`, `\` or `..`. If the rules or `dns` use `geosite:`, `geoip:`
+or `ext:` and the files aren't found, startup fails with an error naming the missing files.
+
+Xray matches config keys case-insensitively (`"API"` is `"api"`), and so does all of the above.
+
+The config itself is never logged, even with `-debug`: it contains keys. Only a summary is: the number
+of outbounds, the default outbound's tag and whether there are balancers.
+
+**Flags:**
+
+| With `-xray-json` | Flags |
+|---|---|
+| Work as usual | `-listen`, `-http`, `-proxy-user`/`-proxy-pass`, `-stats-socket`, `-assets-path`, `-debug`, `-dpi-socks`/`-route-dpi`/`-dpi-check`/`-dpi-check-interval`, `-fakedns`, `-tcp-user-timeout` |
+| Used only if the config doesn't set it | `-dns` (only without a `dns` section), `-dns-query-strategy` (only without `dns.queryStrategy`); `-fakedns` puts `fakedns` first in the config's `dns.servers` |
+| Ignored with a warning | `-route-direct`, `-route-block`, `-fragment`, `-mux`, `-hc-interval`, `-hc-destination` |
+| Fatal error | `-link`, `-wg`/`-wg-*`, `-local-socks5`, `-local-address`, `-direct-address`, `-socks5-chain` |
+
+`-tcp-user-timeout` is applied to `vless`, `vmess`, `trojan` and `shadowsocks` outbounds (except over mKCP)
+that don't set `sockopt.tcpUserTimeout` themselves; `freedom`, `blackhole`, `dns`, `hysteria` and
+`wireguard` outbounds are left alone.
+
+**Stats socket:** `stats` counts the traffic of the config's `vless`, `vmess`, `trojan`, `shadowsocks`,
+`hysteria`, `wireguard`, `socks` and `http` outbounds. `status` reports the config's own observatory
+(`"active":"none"` without one). `check` answers `not in dual-route mode`.
+
+### Latency test for Xray configs
+
+`-test-configs <file>` (or `-` for stdin) is `-test-links` for configs: the input is a JSON array of
+configs like the ones above (e.g. a whole Remnawave JSON subscription), and the output is the same, one
+line per config, with `index` being its position in the array:
+
+```bash
+./vless-client -test-configs subscription.json
+```
+
+```json
+{"index":1,"ms":187}
+{"index":0,"error":"timeout"}
+{"index":2,"error":"invalid config: no proxy outbound (tagged \"proxy\", or of a proxy protocol)"}
+```
+
+Each config's proxy outbound is measured: the outbound tagged `proxy` or, without one, the first outbound
+of a `vless`, `vmess`, `trojan`, `shadowsocks`, `hysteria`, `wireguard`, `socks` or `http` protocol, plus
+the outbounds it's dialed through (`sockopt.dialerProxy`, or `proxySettings.tag`). The throwaway instance
+has only those outbounds, no routing, and the config's `dns` (or `-dns` without one). Mux is always off,
+`-fragment` isn't added, and file references are refused as above. `-test-url`, `-test-timeout`,
+`-test-concurrency`, `-dns`, `-dns-query-strategy` and `-assets-path` work as with `-test-links`.
+
 ## Flags
 
 | Flag | Default | Description |
 |---|---|---|
-| `-listen` | *(required)* | SOCKS5 proxy listen address `ip:port` (not needed with `-test-links`) |
+| `-listen` | *(required)* | SOCKS5 proxy listen address `ip:port` (not needed with `-test-links`/`-test-configs`) |
 | `-link` | | Proxy link: `vless://`, `trojan://`, or `hysteria2://` (`hy2://`) |
+| `-xray-json` | | Ready-made Xray client config to run (one JSON object); see [Ready-made Xray config](#ready-made-xray-config) |
 | `-config` | `config.yaml` | Path to YAML config file (loaded if present; CLI flags override its values) |
 | `-local-address` | | Override link destination `host:port` (local/CDN route) |
 | `-direct-address` | | Direct server `host:port`; enables load balancing between local and direct routes |
@@ -448,6 +551,7 @@ and proxy flag is ignored, and Mux is always off so it doesn't skew the first co
 | `-dpi-check` | `https://www.youtube.com/generate_204` | URL fetched through `-dpi-socks` to check that the bypass path works |
 | `-dpi-check-interval` | `30` | Seconds between `-dpi-check` probes |
 | `-test-links` | | Check the real delay of each link in this file (`-` = stdin) and exit; see [Link latency test](#link-latency-test) |
+| `-test-configs` | | Check the real delay of each Xray config in this JSON array file (`-` = stdin) and exit; see [Latency test for Xray configs](#latency-test-for-xray-configs) |
 | `-debug` | `false` | Enable xray-core debug logging |
 
 > **WireGuard config priority:** individual `-wg-*` flags override values from `-wg` config file.
@@ -469,6 +573,8 @@ Send a single command line, receive a compact JSON response, connection closes.
 ```json
 {"tx_bytes":123456,"rx_bytes":654321}
 ```
+
+With `-xray-json`, see [Ready-made Xray config](#ready-made-xray-config) for what `stats`, `status` and `check` report.
 
 **`status`** — outbound health (dual-route mode)
 

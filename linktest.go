@@ -27,7 +27,7 @@ import (
 	"github.com/xtls/xray-core/infra/conf/serial"
 )
 
-// linkTestOptions holds the settings shared by every -test-links check.
+// linkTestOptions holds the settings shared by every -test-links/-test-configs check.
 type linkTestOptions struct {
 	url           string
 	timeout       time.Duration
@@ -36,8 +36,9 @@ type linkTestOptions struct {
 	fragment      map[string]any
 }
 
-// linkTestResult is one line of -test-links output. Index is the link's line number in the
-// input (0-based, counting skipped lines too); exactly one of MS and Error is set.
+// linkTestResult is one line of -test-links/-test-configs output. Index is the link's line
+// number in the input (0-based, counting skipped lines too) or the config's position in the
+// array; exactly one of MS and Error is set.
 type linkTestResult struct {
 	Index int    `json:"index"`
 	MS    *int64 `json:"ms,omitempty"`
@@ -53,9 +54,24 @@ func runLinkTests(ctx context.Context, input io.Reader, concurrency int, opts li
 	if err != nil {
 		return err
 	}
+	jobs := make([]testJob, len(links))
+	for i, link := range links {
+		if link != "" {
+			jobs[i] = func(ctx context.Context) (time.Duration, error) { return testLink(ctx, link, opts) }
+		}
+	}
+	runTestJobs(ctx, jobs, concurrency, debug)
+	return nil
+}
 
+// testJob is one check of a -test-links/-test-configs run.
+type testJob func(context.Context) (time.Duration, error)
+
+// runTestJobs runs jobs with up to concurrency at a time and writes one result line per job to
+// stdout, with the job's position as its index. A nil job is skipped but keeps its index.
+func runTestJobs(ctx context.Context, jobs []testJob, concurrency int, debug bool) {
 	// stdout carries results here, but Xray logs to stdout by default: route its log to stderr
-	// instead, and keep the per-check instances from replacing that (see testLink).
+	// instead, and keep the per-check instances from replacing that (see measureConfig).
 	severity := commlog.Severity_Error
 	if debug {
 		severity = commlog.Severity_Debug
@@ -73,8 +89,8 @@ func runLinkTests(ctx context.Context, input io.Reader, concurrency int, opts li
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
 dispatch:
-	for i, link := range links {
-		if link == "" {
+	for i, job := range jobs {
+		if job == nil {
 			continue
 		}
 		select {
@@ -88,7 +104,7 @@ dispatch:
 				<-sem
 				wg.Done()
 			}()
-			d, err := testLink(ctx, link, opts)
+			d, err := runTestJob(ctx, job)
 			if ctx.Err() != nil {
 				return
 			}
@@ -106,7 +122,17 @@ dispatch:
 	if ctx.Err() != nil {
 		log.Println("Link test canceled")
 	}
-	return nil
+}
+
+// runTestJob runs job, turning a panic into an error: one malformed input must not take the
+// whole batch down.
+func runTestJob(ctx context.Context, job testJob) (d time.Duration, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("internal error: %v", r)
+		}
+	}()
+	return job(ctx)
 }
 
 // readLinkLines reads input line by line. Blank lines and "#" comments come back as "" so that
@@ -133,14 +159,7 @@ func readLinkLines(input io.Reader) ([]string, error) {
 
 // testLink starts a throwaway Xray instance with link as its only outbound and times one HTTP
 // request to opts.url through it, from sending the request to receiving the response status.
-func testLink(ctx context.Context, link string, opts linkTestOptions) (d time.Duration, err error) {
-	// One malformed link must not take the whole batch down.
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("internal error: %v", r)
-		}
-	}()
-
+func testLink(ctx context.Context, link string, opts linkTestOptions) (time.Duration, error) {
 	cfg, err := parseProxyLink(link)
 	if err != nil {
 		return 0, fmt.Errorf("invalid link: %v", err)
@@ -154,22 +173,30 @@ func testLink(ctx context.Context, link string, opts linkTestOptions) (d time.Du
 		cfg.Fragment = opts.fragment
 	}
 	// No mux: it would skew the first connection's time.
-	jsonConfig, err := json.Marshal(map[string]any{
-		"log":       map[string]any{"loglevel": "none", "access": "none"},
+	return measureConfig(ctx, map[string]any{
 		"dns":       buildDNS(opts.dns, opts.queryStrategy),
 		"outbounds": []any{buildOutbound(cfg, "proxy", 0)},
-	})
+	}, opts, "invalid link")
+}
+
+// measureConfig starts a throwaway Xray instance from xcfg (an Xray JSON config without "log";
+// its first outbound gets all traffic) and times one HTTP request to opts.url through it, from
+// sending the request to receiving the response status. Errors building the instance are
+// prefixed with invalid.
+func measureConfig(ctx context.Context, xcfg map[string]any, opts linkTestOptions, invalid string) (d time.Duration, err error) {
+	xcfg["log"] = map[string]any{"loglevel": "none", "access": "none"}
+	jsonConfig, err := json.Marshal(xcfg)
 	if err != nil {
-		return 0, fmt.Errorf("invalid link: %v", err)
+		return 0, fmt.Errorf("%s: %v", invalid, err)
 	}
 	config, err := serial.LoadJSONConfig(bytes.NewReader(jsonConfig))
 	if err != nil {
-		return 0, fmt.Errorf("invalid link: %v", err)
+		return 0, fmt.Errorf("%s: %v", invalid, err)
 	}
 	config.App = withoutLogApp(config.App)
 	server, err := core.New(config)
 	if err != nil {
-		return 0, fmt.Errorf("invalid link: %v", err)
+		return 0, fmt.Errorf("%s: %v", invalid, err)
 	}
 	if err := server.Start(); err != nil {
 		return 0, errors.New(shortLinkError(err))

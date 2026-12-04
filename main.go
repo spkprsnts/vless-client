@@ -21,6 +21,7 @@ import (
 	"context"
 	"time"
 
+	"google.golang.org/protobuf/proto"
 	"gopkg.in/yaml.v3"
 
 	"github.com/xtls/xray-core/app/observatory"
@@ -131,6 +132,9 @@ type FileConfig struct {
 	FakeDNS        *bool  `yaml:"fakedns"`
 	Fragment       string `yaml:"fragment"`
 	TCPUserTimeout *int   `yaml:"tcp_user_timeout"`
+	XrayJSON       string `yaml:"xray_json"`
+	// XrayJSONAlt accepts the flag's own spelling as the key too.
+	XrayJSONAlt string `yaml:"xray-json"`
 }
 
 // loadFileConfig reads and parses the YAML config at path. If the file is missing and
@@ -153,7 +157,7 @@ func loadFileConfig(path string, explicit bool) (*FileConfig, error) {
 
 // applyFileConfig fills flag values from the file config, skipping any flag the user
 // explicitly set on the command line (those always win).
-func applyFileConfig(fc *FileConfig, setFlags map[string]bool, link, wgConfigPath, wgPrivateKey, wgPublicKey, wgPresharedKey, wgEndpoint, wgAddress, listen, httpSep, dnsServers, dnsQueryStrategy, localAddress, directAddress, localSocks5, statsSocket, proxyUser, proxyPass, assetsPath, routeDirect, routeBlock, hcDestination, fragment, dpiSocks, routeDPI, dpiCheck *string, wgMTU, wgKeepAlive, hcInterval, muxConcurrency, dpiCheckInterval, tcpUserTimeout *int, debug, fakeDNS, socks5Chain *bool) {
+func applyFileConfig(fc *FileConfig, setFlags map[string]bool, link, wgConfigPath, wgPrivateKey, wgPublicKey, wgPresharedKey, wgEndpoint, wgAddress, listen, httpSep, dnsServers, dnsQueryStrategy, localAddress, directAddress, localSocks5, statsSocket, proxyUser, proxyPass, assetsPath, routeDirect, routeBlock, hcDestination, fragment, dpiSocks, routeDPI, dpiCheck *string, wgMTU, wgKeepAlive, hcInterval, muxConcurrency, dpiCheckInterval, tcpUserTimeout *int, debug, fakeDNS, socks5Chain *bool, xrayJSON *string) {
 	str := func(name string, dst *string, src string) {
 		if !setFlags[name] && src != "" {
 			*dst = src
@@ -204,6 +208,8 @@ func applyFileConfig(fc *FileConfig, setFlags map[string]bool, link, wgConfigPat
 	str("fragment", fragment, fc.Fragment)
 	intp("tcp-user-timeout", tcpUserTimeout, fc.TCPUserTimeout)
 	boolp("socks5-chain", socks5Chain, fc.Socks5Chain)
+	str("xray-json", xrayJSON, fc.XrayJSON)
+	str("xray-json", xrayJSON, fc.XrayJSONAlt)
 }
 
 // Simple INI parser for WireGuard config
@@ -465,13 +471,19 @@ func normalizeQueryStrategy(v string) (string, error) {
 // Xray's own queries to plain-UDP DNS servers also pass through routing and would otherwise
 // loop back into dns-out.
 func dnsHijack() (outbound, rule map[string]any) {
-	outbound = map[string]any{"tag": "dns-out", "protocol": "dns"}
+	return dnsHijackTagged("dns-out")
+}
+
+// dnsHijackTagged is dnsHijack with the dns outbound tagged outboundTag (-xray-json uses a
+// prefixed tag so it can't collide with the config's own outbounds).
+func dnsHijackTagged(outboundTag string) (outbound, rule map[string]any) {
+	outbound = map[string]any{"tag": outboundTag, "protocol": "dns"}
 	rule = map[string]any{
 		"type":        "field",
 		"inboundTag":  []string{"socks-in"},
 		"network":     "udp",
 		"port":        53,
-		"outboundTag": "dns-out",
+		"outboundTag": outboundTag,
 	}
 	return outbound, rule
 }
@@ -1205,6 +1217,19 @@ const defaultRouteDPI = "domain:youtube.com,domain:youtu.be,domain:googlevideo.c
 // then route ALL general traffic (not just -route-direct's own explicit rule) through it —
 // silently bypassing the tunnel entirely. "bypass-out" shares no prefix with "direct"/"local".
 func buildGeoRouting(routeDirect, routeBlock, dpiSocks, routeDPI string) (outbounds []any, rules []any, domainStrategy string) {
+	return buildGeoRoutingTagged(defaultGeoTags, routeDirect, routeBlock, dpiSocks, routeDPI)
+}
+
+// geoRoutingTags names the outbounds buildGeoRoutingTagged creates.
+type geoRoutingTags struct {
+	block, dpi, bypass string
+}
+
+// defaultGeoTags are the outbound tags of the link/WireGuard/SOCKS5 modes.
+var defaultGeoTags = geoRoutingTags{block: "block-out", dpi: dpiOutboundTag, bypass: "bypass-out"}
+
+// buildGeoRoutingTagged is buildGeoRouting with the outbound tags taken from tags.
+func buildGeoRoutingTagged(tags geoRoutingTags, routeDirect, routeBlock, dpiSocks, routeDPI string) (outbounds []any, rules []any, domainStrategy string) {
 	domainStrategy = "AsIs"
 	// match returns the domain rule and the ip rule for spec; either is nil when it has no entries.
 	match := func(spec string) (domainRule, ipRule map[string]any) {
@@ -1228,11 +1253,11 @@ func buildGeoRouting(routeDirect, routeBlock, dpiSocks, routeDPI string) (outbou
 	if d, ip := match(routeBlock); d != nil || ip != nil {
 		for _, rule := range []map[string]any{d, ip} {
 			if rule != nil {
-				rule["outboundTag"] = "block-out"
+				rule["outboundTag"] = tags.block
 				rules = append(rules, rule)
 			}
 		}
-		outbounds = append(outbounds, simple("block-out", "blackhole"))
+		outbounds = append(outbounds, simple(tags.block, "blackhole"))
 		hasBlockOut = true
 	}
 	if dpiSocks != "" {
@@ -1249,9 +1274,9 @@ func buildGeoRouting(routeDirect, routeBlock, dpiSocks, routeDPI string) (outbou
 				quic := maps.Clone(half.rule)
 				quic["network"] = "udp"
 				quic["port"] = 443
-				quic["outboundTag"] = "block-out"
+				quic["outboundTag"] = tags.block
 				quic["ruleTag"] = half.quicTag
-				half.rule["outboundTag"] = dpiOutboundTag
+				half.rule["outboundTag"] = tags.dpi
 				half.rule["ruleTag"] = half.tag
 				quics = append(quics, quic)
 				plains = append(plains, half.rule)
@@ -1260,19 +1285,19 @@ func buildGeoRouting(routeDirect, routeBlock, dpiSocks, routeDPI string) (outbou
 				rules = append(rules, r)
 			}
 			if !hasBlockOut {
-				outbounds = append(outbounds, simple("block-out", "blackhole"))
+				outbounds = append(outbounds, simple(tags.block, "blackhole"))
 			}
-			outbounds = append(outbounds, buildSocks5Outbound(dpiOutboundTag, dpiSocks, "", ""))
+			outbounds = append(outbounds, buildSocks5Outbound(tags.dpi, dpiSocks, "", ""))
 		}
 	}
 	if d, ip := match(routeDirect); d != nil || ip != nil {
 		for _, rule := range []map[string]any{d, ip} {
 			if rule != nil {
-				rule["outboundTag"] = "bypass-out"
+				rule["outboundTag"] = tags.bypass
 				rules = append(rules, rule)
 			}
 		}
-		outbounds = append(outbounds, simple("bypass-out", "freedom"))
+		outbounds = append(outbounds, simple(tags.bypass, "freedom"))
 	}
 	return outbounds, rules, domainStrategy
 }
@@ -1554,7 +1579,9 @@ func buildSocks5XrayConfig(localSocks5, localSocks5User, localSocks5Pass, listen
 }
 
 // dpiRouterConfigs returns the routing config Xray was started with (the -route-dpi rules in
-// place) and a copy without those rules, for watchDPIRoute to switch between.
+// place) and a copy without those rules, for watchDPIRoute to switch between. The copy is a
+// clone of the whole config, so balancers and every other field (a -xray-json config brings its
+// own) stay as they are.
 func dpiRouterConfigs(config *core.Config) (on, off *xserial.TypedMessage, err error) {
 	for _, app := range config.App {
 		inst, err := app.GetInstance()
@@ -1565,7 +1592,8 @@ func dpiRouterConfigs(config *core.Config) (on, off *xserial.TypedMessage, err e
 		if !ok {
 			continue
 		}
-		without := &router.Config{DomainStrategy: rc.DomainStrategy, BalancingRule: rc.BalancingRule}
+		without := proto.Clone(rc).(*router.Config)
+		without.Rule = nil
 		for _, rule := range rc.Rule {
 			if !isDPIRuleTag(rule.RuleTag) {
 				without.Rule = append(without.Rule, rule)
@@ -1654,9 +1682,10 @@ func watchDPIRoute(r routing.Router, socksAddr, checkURL string, interval time.D
 	}
 }
 
-// runTestLinksMode validates the -test-* flags, opens the -test-links input and runs
-// runLinkTests until it's done or SIGINT/SIGTERM arrives. Every other mode flag is ignored.
-func runTestLinksMode(path, testURL string, timeoutSec, concurrency int, opts linkTestOptions, debug bool) {
+// runTestLinksMode validates the -test-* flags, opens the input of flagName (-test-links or
+// -test-configs) and runs run (runLinkTests or runConfigTests) until it's done or SIGINT/SIGTERM
+// arrives. Every other mode flag is ignored.
+func runTestLinksMode(flagName, path, testURL string, timeoutSec, concurrency int, opts linkTestOptions, debug bool, run func(context.Context, io.Reader, int, linkTestOptions, bool) error) {
 	if u, err := url.Parse(testURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		log.Fatalf("Invalid -test-url %q: want an http:// or https:// URL", testURL)
 	}
@@ -1673,7 +1702,7 @@ func runTestLinksMode(path, testURL string, timeoutSec, concurrency int, opts li
 	if path != "-" {
 		f, err := os.Open(path)
 		if err != nil {
-			log.Fatalf("Failed to open -test-links file: %v", err)
+			log.Fatalf("Failed to open %s file: %v", flagName, err)
 		}
 		defer f.Close()
 		input = f
@@ -1681,7 +1710,7 @@ func runTestLinksMode(path, testURL string, timeoutSec, concurrency int, opts li
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if err := runLinkTests(ctx, input, concurrency, opts, debug); err != nil {
+	if err := run(ctx, input, concurrency, opts, debug); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -1735,10 +1764,12 @@ func main() {
 	fakeDNS := flag.Bool("fakedns", false, "Serve synthetic IPs for DNS lookups instead of resolving for real, recovering the domain via sniffing for routing (useful for apps/protocols that resolve via IP before connecting)")
 	fragment := flag.String("fragment", "", "Split the TLS ClientHello of direct connections to the server (security=tls/reality): packets,length,delay (e.g. tlshello,100-200,10-20); empty = off")
 	tcpUserTimeout := flag.Int("tcp-user-timeout", 30, "Seconds without an ACK after which a TCP connection to the server is dropped (TCP_USER_TIMEOUT), so connections left on a dead network fail fast; applies to vless/trojan links, 0 = off")
+	xrayJSON := flag.String("xray-json", "", "Path to a ready-made Xray client config (one JSON object, as in Remnawave/Marzban JSON subscriptions) run nearly as is: its outbounds, routing, DNS, observatory and mux are kept, its inbounds, log, api, reverse and metrics are replaced or removed")
 	testLinks := flag.String("test-links", "", "Measure the real delay of each proxy link in this file (one per line, - for stdin), print one JSON line per link to stdout and exit")
-	testURL := flag.String("test-url", "http://connectivitycheck.gstatic.com/generate_204", "URL requested through each server by -test-links")
-	testTimeout := flag.Int("test-timeout", 5, "Timeout of one -test-links check in seconds")
-	testConcurrency := flag.Int("test-concurrency", 8, "Number of -test-links checks run at once")
+	testConfigs := flag.String("test-configs", "", "Measure the real delay of the proxy outbound of each Xray config in this JSON array file (- for stdin), print one JSON line per config to stdout and exit")
+	testURL := flag.String("test-url", "http://connectivitycheck.gstatic.com/generate_204", "URL requested through each server by -test-links/-test-configs")
+	testTimeout := flag.Int("test-timeout", 5, "Timeout of one -test-links/-test-configs check in seconds")
+	testConcurrency := flag.Int("test-concurrency", 8, "Number of -test-links/-test-configs checks run at once")
 	configPath := flag.String("config", "config.yaml", "Path to YAML config file (loaded if present; explicit CLI flags override its values)")
 	flag.Parse()
 
@@ -1754,11 +1785,15 @@ func main() {
 			link, wgConfigPath, wgPrivateKey, wgPublicKey, wgPresharedKey, wgEndpoint, wgAddress,
 			listen, httpSep, dnsServers, dnsQueryStrategy, localAddress, directAddress, localSocks5, statsSocket, proxyUser, proxyPass,
 			assetsPath, routeDirect, routeBlock, hcDestination, fragment, dpiSocks, routeDPI, dpiCheck,
-			wgMTU, wgKeepAlive, hcInterval, muxConcurrency, dpiCheckInterval, tcpUserTimeout, debug, fakeDNS, socks5Chain)
+			wgMTU, wgKeepAlive, hcInterval, muxConcurrency, dpiCheckInterval, tcpUserTimeout, debug, fakeDNS, socks5Chain, xrayJSON)
 		log.Printf("Loaded config file %s", *configPath)
 	}
 
-	if *listen == "" && *testLinks == "" {
+	if *testLinks != "" && *testConfigs != "" {
+		log.Fatal("-test-links and -test-configs cannot be used together")
+	}
+	testMode := *testLinks != "" || *testConfigs != ""
+	if *listen == "" && !testMode {
 		log.Fatal("-listen is required")
 	}
 
@@ -1776,7 +1811,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if fragmentMask != nil && *link == "" && *testLinks == "" {
+	if fragmentMask != nil && *link == "" && !testMode && *xrayJSON == "" {
 		log.Println("warning: -fragment only applies to -link (vless/trojan) and will be ignored")
 	}
 
@@ -1787,13 +1822,67 @@ func main() {
 		}
 	}
 
-	if *testLinks != "" {
-		runTestLinksMode(*testLinks, *testURL, *testTimeout, *testConcurrency, linkTestOptions{
+	if testMode {
+		opts := linkTestOptions{
 			dns:           dnsList,
 			queryStrategy: queryStrategy,
 			fragment:      fragmentMask,
-		}, *debug)
+		}
+		if *testConfigs != "" {
+			// A config brings its own transport settings: -fragment is not added to it.
+			opts.fragment = nil
+			runTestLinksMode("-test-configs", *testConfigs, *testURL, *testTimeout, *testConcurrency, opts, *debug, runConfigTests)
+		} else {
+			runTestLinksMode("-test-links", *testLinks, *testURL, *testTimeout, *testConcurrency, opts, *debug, runLinkTests)
+		}
 		return
+	}
+
+	if *xrayJSON != "" {
+		// The config brings its own outbounds, so every flag that builds one conflicts with it.
+		conflicts := []struct {
+			name string
+			set  bool
+		}{
+			{"-link", *link != ""},
+			{"-wg", *wgConfigPath != ""},
+			{"-wg-private-key", *wgPrivateKey != ""},
+			{"-wg-public-key", *wgPublicKey != ""},
+			{"-wg-preshared-key", *wgPresharedKey != ""},
+			{"-wg-endpoint", *wgEndpoint != ""},
+			{"-wg-address", *wgAddress != ""},
+			{"-wg-mtu", *wgMTU != 0},
+			{"-wg-keepalive", *wgKeepAlive != 0},
+			{"-local-socks5", *localSocks5 != ""},
+			{"-local-address", *localAddress != ""},
+			{"-direct-address", *directAddress != ""},
+			{"-socks5-chain", *socks5Chain},
+		}
+		for _, c := range conflicts {
+			if c.set {
+				log.Fatalf("-xray-json cannot be used together with %s", c.name)
+			}
+		}
+		// The config's own routing, transport and balancers take their place.
+		ignored := []struct {
+			name string
+			set  bool
+		}{
+			{"-route-direct", *routeDirect != ""},
+			{"-route-block", *routeBlock != ""},
+			{"-fragment", fragmentMask != nil},
+			{"-mux", *muxConcurrency != 0},
+			{"-hc-interval", *hcInterval != 30},
+			{"-hc-destination", *hcDestination != "http://connectivitycheck.gstatic.com/generate_204"},
+		}
+		for _, c := range ignored {
+			if c.set {
+				log.Printf("warning: %s is ignored with -xray-json (the config brings its own)", c.name)
+			}
+		}
+		if *tcpUserTimeout < 0 {
+			log.Fatalf("Invalid -tcp-user-timeout %d: must not be negative", *tcpUserTimeout)
+		}
 	}
 
 	// dpiSocksAddr stays empty (and the generated config unchanged) unless -dpi-socks is set.
@@ -1837,10 +1926,56 @@ func main() {
 	// re-deriving it from flags on their own.
 	var dualOutbound bool
 
+	// proxyTags are the outbounds whose traffic the stats socket counts.
+	proxyTags := []string{"proxy"}
+
 	// Determine mode based on flags (flags > file > link)
 	useWgFlags := *wgPrivateKey != "" && *wgPublicKey != "" && *wgEndpoint != ""
 
-	if useWgFlags {
+	if *xrayJSON != "" {
+		// Mode 0: a ready-made Xray config (conflicting flags were rejected above)
+		raw, err := os.ReadFile(*xrayJSON)
+		if err != nil {
+			log.Fatalf("Failed to read -xray-json file: %v", err)
+		}
+		res, err := prepareXrayJSONConfig(raw, xrayJSONOptions{
+			listen:         *listen,
+			http:           *httpSep,
+			user:           *proxyUser,
+			pass:           *proxyPass,
+			fakeDNS:        *fakeDNS,
+			debug:          *debug,
+			dns:            dnsList,
+			queryStrategy:  queryStrategy,
+			dpiSocks:       dpiSocksAddr,
+			routeDPI:       routeDPIList,
+			tcpUserTimeout: *tcpUserTimeout,
+		})
+		if err != nil {
+			log.Fatalf("xray-json: %v", err)
+		}
+		for _, w := range res.warnings {
+			log.Printf("xray-json: warning: %s", w)
+		}
+		dnsExplicit := setFlags["dns"] || (fileCfg != nil && fileCfg.DNS != "")
+		if res.dnsFromConfig && dnsExplicit {
+			log.Println("xray-json: the config has its own \"dns\" section, -dns is ignored")
+		}
+		if res.queryStrategyFromConfig && queryStrategy != "" {
+			log.Println("xray-json: the config sets its own dns.queryStrategy, -dns-query-strategy is ignored")
+		}
+		if err := checkGeoAssets(res.assetFiles); err != nil {
+			log.Fatalf("xray-json: %v", err)
+		}
+		// Only a summary: the config itself carries keys and passwords.
+		balancers := "no"
+		if res.balancers > 0 {
+			balancers = fmt.Sprintf("yes (%d)", res.balancers)
+		}
+		log.Printf("Using Xray config from %s: %d outbounds, default %q, balancers: %s", *xrayJSON, res.outbounds, res.defaultTag, balancers)
+		jsonConfig = res.config
+		proxyTags = res.proxyTags
+	} else if useWgFlags {
 		// Mode 1: WireGuard from flags (highest priority)
 		log.Println("Using WireGuard config from flags")
 
@@ -2013,7 +2148,7 @@ func main() {
 			log.Fatal("Failed to build SOCKS5 Xray configuration:", err)
 		}
 	} else {
-		log.Fatal("No configuration provided. Use -link (vless/trojan/hysteria2), -wg (for WireGuard file), wg-* flags, or -local-socks5.")
+		log.Fatal("No configuration provided. Use -link (vless/trojan/hysteria2), -wg (for WireGuard file), wg-* flags, -local-socks5 or -xray-json.")
 	}
 
 	// Load config using serial.LoadJSONConfig (requires io.Reader)
@@ -2108,11 +2243,11 @@ func main() {
 	}
 
 	// dpi-out is left out on purpose: it never carries tunnel traffic.
-	outboundTags := []string{"proxy"}
+	outboundTags := proxyTags
 	if dualOutbound {
 		outboundTags = []string{"local", "direct"}
 	}
-	startStatsSocket(*statsSocket, server, outboundTags)
+	startStatsSocket(*statsSocket, server, outboundTags, dualOutbound)
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
