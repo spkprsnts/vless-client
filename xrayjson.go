@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"slices"
 	"strings"
 	"time"
@@ -740,7 +741,8 @@ func addAsset(s string, files map[string]bool) error {
 }
 
 // runConfigTests is the -test-configs mode: like runLinkTests, for a JSON array of Xray
-// configs, measuring each one's proxy outbound (see selectTestOutbounds).
+// configs. Each config's line is the best delay among the outbounds its default traffic goes
+// through (see selectTestCandidates), each measured in an instance of its own.
 func runConfigTests(ctx context.Context, input io.Reader, concurrency int, opts linkTestOptions, debug bool) error {
 	raw, err := io.ReadAll(input)
 	if err != nil {
@@ -754,34 +756,76 @@ func runConfigTests(ctx context.Context, input io.Reader, concurrency int, opts 
 	if !ok {
 		return fmt.Errorf("-test-configs wants a JSON array of configs, got %s", jsonKind(v))
 	}
-	jobs := make([]testJob, len(list))
+	records := make([]testRecord, 0, len(list))
 	for i, c := range list {
-		jobs[i] = func(ctx context.Context) (time.Duration, error) { return testConfig(ctx, c, opts) }
+		records = append(records, configTestRecord(i, c, opts))
 	}
-	runTestJobs(ctx, jobs, concurrency, debug)
+	runTestJobs(ctx, records, concurrency, debug)
 	return nil
 }
 
-// testConfig measures the proxy outbound of one -test-configs config in an instance of its
-// own: only that outbound (and its dialerProxy chain), no routing, the config's DNS.
-func testConfig(ctx context.Context, c any, opts linkTestOptions) (time.Duration, error) {
+// configTestRecord builds the record of config c at index: one job per candidate outbound, each
+// with only that outbound (and its dialerProxy chain), no routing, and the config's DNS.
+func configTestRecord(index int, c any, opts linkTestOptions) testRecord {
+	rec := testRecord{index: index}
 	cfg, ok := c.(map[string]any)
 	if !ok {
-		return 0, fmt.Errorf("invalid config: not an object but %s", jsonKind(c))
+		rec.err = fmt.Errorf("invalid config: not an object but %s", jsonKind(c))
+		return rec
 	}
-	xcfg, err := buildTestConfig(cfg, opts)
+	cands, err := selectTestCandidates(cfg)
 	if err != nil {
-		return 0, fmt.Errorf("invalid config: %v", err)
+		rec.err = fmt.Errorf("invalid config: %v", err)
+		return rec
 	}
-	return measureConfig(ctx, xcfg, opts, "invalid config")
+	if cands.skipped > 0 {
+		log.Printf("-test-configs: config %d: balancer %q has %d candidates, measuring the first %d", index, cands.balancer, len(cands.outbounds)+cands.skipped, len(cands.outbounds))
+	}
+	for j, idx := range cands.outbounds {
+		if idx == cands.primary {
+			rec.primary = j
+		}
+		// Each job gets a copy: building and running an instance changes its config.
+		xcfg, err := buildTestConfig(deepCopyJSON(cfg).(map[string]any), opts, idx)
+		rec.jobs = append(rec.jobs, func(ctx context.Context) (time.Duration, error) {
+			if err != nil {
+				return 0, fmt.Errorf("invalid config: %v", err)
+			}
+			return measureConfig(ctx, xcfg, opts, "invalid config")
+		})
+	}
+	return rec
 }
 
-// buildTestConfig builds the instance config testConfig runs for cfg.
-func buildTestConfig(cfg map[string]any, opts linkTestOptions) (map[string]any, error) {
+// deepCopyJSON copies a decoded JSON value.
+func deepCopyJSON(v any) any {
+	switch v := v.(type) {
+	case map[string]any:
+		m := make(map[string]any, len(v))
+		for k, e := range v {
+			m[k] = deepCopyJSON(e)
+		}
+		return m
+	case []any:
+		l := make([]any, len(v))
+		for i, e := range v {
+			l[i] = deepCopyJSON(e)
+		}
+		return l
+	}
+	return v
+}
+
+// buildTestConfig builds the instance config that measures outbound idx of cfg.
+func buildTestConfig(cfg map[string]any, opts linkTestOptions, idx int) (map[string]any, error) {
 	if err := canonKeys(cfg, "outbounds", "dns", "fakeDns"); err != nil {
 		return nil, err
 	}
-	outbounds, err := selectTestOutbounds(cfg)
+	all, byTag, err := parseTestOutbounds(cfg)
+	if err != nil {
+		return nil, err
+	}
+	outbounds, err := testOutboundChain(all, byTag, idx)
 	if err != nil {
 		return nil, err
 	}
@@ -825,41 +869,203 @@ func buildTestConfig(cfg map[string]any, opts linkTestOptions) (map[string]any, 
 	return xcfg, nil
 }
 
-// selectTestOutbounds picks the outbound -test-configs measures: the one tagged "proxy", or else
-// the first one with a proxy protocol. It comes first in the result, followed by the outbounds
-// its connection is dialed through (sockopt.dialerProxy, or the older proxySettings.tag).
-func selectTestOutbounds(cfg map[string]any) ([]any, error) {
+// parseTestOutbounds returns cfg's outbounds and the position of each tag (its first outbound).
+func parseTestOutbounds(cfg map[string]any) ([]map[string]any, map[string]int, error) {
 	list, _ := cfg["outbounds"].([]any)
-	byTag := map[string]map[string]any{}
-	var all []map[string]any
+	byTag := map[string]int{}
+	all := make([]map[string]any, 0, len(list))
 	for i, o := range list {
 		ob, ok := o.(map[string]any)
 		if !ok {
-			return nil, fmt.Errorf("outbounds[%d] is not an object", i)
+			return nil, nil, fmt.Errorf("outbounds[%d] is not an object", i)
 		}
 		if err := canonKeys(ob, "tag", "protocol", "streamSettings", "proxySettings"); err != nil {
-			return nil, fmt.Errorf("outbounds[%d]: %v", i, err)
+			return nil, nil, fmt.Errorf("outbounds[%d]: %v", i, err)
 		}
 		all = append(all, ob)
 		if tag := asString(ob["tag"]); tag != "" {
 			if _, dup := byTag[tag]; !dup {
-				byTag[tag] = ob
+				byTag[tag] = i
 			}
 		}
 	}
-	selected := byTag["proxy"]
-	if selected == nil {
-		for _, ob := range all {
-			if slices.Contains(xrayJSONProxyProtocols, strings.ToLower(asString(ob["protocol"]))) {
-				selected = ob
+	return all, byTag, nil
+}
+
+func isProxyOutbound(ob map[string]any) bool {
+	return slices.Contains(xrayJSONProxyProtocols, strings.ToLower(asString(ob["protocol"])))
+}
+
+// maxTestCandidates bounds the outbounds measured for one config.
+const maxTestCandidates = 16
+
+// testCandidates are the outbounds -test-configs measures for a config, by position in
+// "outbounds".
+type testCandidates struct {
+	outbounds []int
+	primary   int    // the outbound tagged "proxy", or else the first of a proxy protocol; -1 if none
+	balancer  string // the balancer the candidates come from, if any
+	skipped   int    // candidates left out beyond maxTestCandidates
+}
+
+// selectTestCandidates picks the outbounds a config's default traffic goes through, without
+// running anything. The last routing rule that catches any TCP traffic decides: its balancer's
+// candidates (outbounds of a proxy protocol whose tag starts with one of its selectors, as Xray
+// matches them, plus its fallbackTag), or its outbound if that is of a proxy protocol. Without
+// such a rule, or when it leads to no proxy outbound, it's the primary outbound.
+func selectTestCandidates(cfg map[string]any) (*testCandidates, error) {
+	if err := canonKeys(cfg, "outbounds", "routing"); err != nil {
+		return nil, err
+	}
+	all, byTag, err := parseTestOutbounds(cfg)
+	if err != nil {
+		return nil, err
+	}
+	res := &testCandidates{primary: -1}
+	if i, ok := byTag["proxy"]; ok {
+		res.primary = i
+	} else {
+		for i, ob := range all {
+			if isProxyOutbound(ob) {
+				res.primary = i
 				break
 			}
 		}
 	}
-	if selected == nil {
-		return nil, errors.New(`no proxy outbound (tagged "proxy", or of a proxy protocol)`)
-	}
 
+	rule, balancers, err := lastCatchAllRule(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if rule != nil {
+		if bt := asString(rule["balancerTag"]); bt != "" {
+			res.balancer = bt
+			res.outbounds, err = balancerCandidates(balancers, bt, all, byTag)
+			if err != nil {
+				return nil, err
+			}
+		} else if i, ok := byTag[asString(rule["outboundTag"])]; ok && isProxyOutbound(all[i]) {
+			res.outbounds = []int{i}
+		}
+	}
+	if len(res.outbounds) == 0 {
+		if res.primary < 0 {
+			return nil, errors.New(`no proxy outbound (tagged "proxy", or of a proxy protocol)`)
+		}
+		res.outbounds = []int{res.primary}
+		res.balancer = ""
+	}
+	if n := len(res.outbounds); n > maxTestCandidates {
+		res.skipped = n - maxTestCandidates
+		res.outbounds = res.outbounds[:maxTestCandidates]
+	}
+	return res, nil
+}
+
+// lastCatchAllRule returns the last routing rule that matches any TCP traffic (no conditions
+// but a network that includes tcp), and the routing balancers.
+func lastCatchAllRule(cfg map[string]any) (map[string]any, []any, error) {
+	routing, _ := cfg["routing"].(map[string]any)
+	if routing == nil {
+		return nil, nil, nil
+	}
+	if err := canonKeys(routing, "rules", "balancers"); err != nil {
+		return nil, nil, fmt.Errorf("routing: %v", err)
+	}
+	var found map[string]any
+	for i, r := range asList(routing["rules"]) {
+		rule, ok := r.(map[string]any)
+		if !ok {
+			continue
+		}
+		if err := canonKeys(rule, "outboundTag", "balancerTag"); err != nil {
+			return nil, nil, fmt.Errorf("routing.rules[%d]: %v", i, err)
+		}
+		if isCatchAllRule(rule) {
+			found = rule
+		}
+	}
+	return found, asList(routing["balancers"]), nil
+}
+
+// isCatchAllRule reports whether rule sends somewhere and has no condition but a network that
+// includes tcp. An empty condition list counts as none, as in Xray.
+func isCatchAllRule(rule map[string]any) bool {
+	if asString(rule["outboundTag"]) == "" && asString(rule["balancerTag"]) == "" {
+		return false
+	}
+	for k, v := range rule {
+		switch strings.ToLower(k) {
+		case "type", "ruletag", "outboundtag", "balancertag", "webhook":
+		case "network":
+			nets, ok := stringList(v)
+			if !ok {
+				return false
+			}
+			if len(nets) == 0 {
+				continue
+			}
+			tcp := false
+			for _, n := range nets {
+				if strings.EqualFold(strings.TrimSpace(n), "tcp") {
+					tcp = true
+				}
+			}
+			if !tcp {
+				return false
+			}
+		default:
+			if !isEmptyJSON(v) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// balancerCandidates returns the proxy outbounds balancer tag can pick, in config order, then
+// its fallbackTag; nil if there's no such balancer.
+func balancerCandidates(balancers []any, tag string, all []map[string]any, byTag map[string]int) ([]int, error) {
+	for i, b := range balancers {
+		bm, ok := b.(map[string]any)
+		if !ok {
+			continue
+		}
+		if err := canonKeys(bm, "tag", "selector", "fallbackTag"); err != nil {
+			return nil, fmt.Errorf("routing.balancers[%d]: %v", i, err)
+		}
+		if asString(bm["tag"]) != tag {
+			continue
+		}
+		selectors, _ := stringList(bm["selector"])
+		var out []int
+		for j, ob := range all {
+			t := asString(ob["tag"])
+			if t == "" || !isProxyOutbound(ob) {
+				continue
+			}
+			for _, sel := range selectors {
+				if strings.HasPrefix(t, sel) {
+					out = append(out, j)
+					break
+				}
+			}
+		}
+		if j, ok := byTag[asString(bm["fallbackTag"])]; ok && isProxyOutbound(all[j]) && !slices.Contains(out, j) {
+			out = append(out, j)
+		}
+		return out, nil
+	}
+	return nil, nil
+}
+
+// testOutboundChain returns outbound idx followed by the outbounds its connection is dialed
+// through (sockopt.dialerProxy, or the older proxySettings.tag).
+func testOutboundChain(all []map[string]any, byTag map[string]int, idx int) ([]any, error) {
+	if idx < 0 || idx >= len(all) {
+		return nil, fmt.Errorf("no outbound %d", idx)
+	}
+	selected := all[idx]
 	result := []any{selected}
 	seen := map[string]bool{asString(selected["tag"]): true}
 	for cur := selected; cur != nil; {
@@ -874,10 +1080,11 @@ func selectTestOutbounds(cfg map[string]any) ([]any, error) {
 			return nil, fmt.Errorf("dialerProxy chain loops back to %q", next)
 		}
 		seen[next] = true
-		cur = byTag[next]
-		if cur == nil {
+		j, ok := byTag[next]
+		if !ok {
 			return nil, fmt.Errorf("dialerProxy outbound %q not found", next)
 		}
+		cur = all[j]
 		result = append(result, cur)
 	}
 	return result, nil

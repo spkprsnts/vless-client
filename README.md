@@ -415,8 +415,14 @@ round-trip and keeps the domain, not just an IP, visible to routing decisions in
 
 `-test-links <file>` (or `-` for stdin) checks a whole list of `vless://`, `trojan://` and `hysteria2://`/`hy2://`
 links in one process and exits, without opening any ports. For each link it starts a throwaway Xray instance
-with that link as its only outbound and times an HTTP request to `-test-url` through it. That's the "real
+with that link as its only outbound and times HTTP requests to `-test-url` through it. That's the "real
 delay" as in v2rayNG, not an ICMP ping of the server's IP.
+
+Each check first sends one untimed warm-up request, so the instance's start-up and cold caches (DNS with a
+domain strategy, the OS resolver, the TLS stack) don't count. Then it sends `-test-rounds` timed requests
+(2 by default), one after another, and reports the lowest time. Every request opens a new connection to
+the server, as a new connection in a running profile does. If the warm-up fails, that error is reported
+and no timed requests are sent. If every timed request fails, the last one's error is reported.
 
 ```bash
 printf 'vless://...\ntrojan://...\nbad-link\n' | ./vless-client -test-links -
@@ -432,8 +438,8 @@ stdout gets one JSON line per link as soon as its check is done, so lines come i
 
 - `index` is the link's 0-based line number in the input. Blank lines and lines starting with `#` are
   skipped but still counted.
-- `ms` is the time from sending the request to receiving the response status. Any HTTP status counts,
-  and redirects aren't followed.
+- `ms` is the lowest of the timed requests, each timed from sending the request to receiving the
+  response status. Any HTTP status counts, and redirects aren't followed.
 - `error` is a short reason: `timeout`, `connection refused`, `tls: ...`, `invalid link: ...`, and so on.
   A bad link gets an error line like any other failure.
 
@@ -444,7 +450,8 @@ are dropped without output and the process exits.
 | Flag | Default | Description |
 |---|---|---|
 | `-test-url` | `http://connectivitycheck.gstatic.com/generate_204` | URL requested through each server |
-| `-test-timeout` | `5` | Timeout of one check in seconds (connecting plus the response) |
+| `-test-timeout` | `5` | Timeout of each request in seconds (connecting plus the response), the warm-up included |
+| `-test-rounds` | `2` | Timed requests after the warm-up (`1` to `5`); the lowest time is reported |
 | `-test-concurrency` | `8` | Number of checks run at once |
 
 `-dns`, `-dns-query-strategy`, `-fragment` and `-assets-path` apply here too. Every other mode, routing
@@ -546,13 +553,28 @@ line per config, with `index` being its position in the array:
 {"index":2,"error":"invalid config: no proxy outbound (tagged \"proxy\", or of a proxy protocol)"}
 ```
 
-Each config's proxy outbound is measured: the outbound tagged `proxy` or, without one, the first outbound
-of a `vless`, `vmess`, `trojan`, `shadowsocks`, `hysteria`, `wireguard`, `socks` or `http` protocol, plus
-the outbounds it's dialed through (`sockopt.dialerProxy`, or `proxySettings.tag`). The throwaway instance
-has only those outbounds, no routing, and the config's `dns` (or `-dns` without one). Mux is always off,
-`-fragment` isn't added, and file references are refused as above. `-test-url`, `-test-timeout`,
-`-test-concurrency`, `-dns`, `-dns-query-strategy` and `-assets-path` work as with `-test-links`. Missing
-geo categories in the config's `dns` are [dropped](#missing-categories) without a `geo: missing` line.
+Which outbounds are measured follows the config's last catch-all routing rule, i.e. the last rule whose
+only conditions are `network` (`tcp` or `tcp,udp`), `type` and `ruleTag`:
+
+- With `balancerTag`, every outbound of a proxy protocol (`vless`, `vmess`, `trojan`, `shadowsocks`,
+  `hysteria`, `wireguard`, `socks` or `http`) whose tag starts with one of the balancer's `selector`
+  entries is a candidate, plus the balancer's `fallbackTag` if it's a proxy protocol too.
+- With `outboundTag`, that outbound is measured if it's of a proxy protocol.
+- Otherwise (no catch-all rule, an unknown balancer, a catch-all to `freedom` and the like), the old rule
+  applies: the outbound tagged `proxy` or, without one, the first outbound of a proxy protocol.
+
+At most 16 candidates are measured; the rest are skipped with a warning on stderr. Each candidate runs in
+its own throwaway instance as a separate job of the `-test-concurrency` pool, and the config's line is
+written once all of them are done: the best candidate's `ms`, or, if all fail, the error of the old-rule
+outbound (or of the first candidate when that outbound isn't one of them). Each instance has the candidate
+plus the outbounds it's dialed through (`sockopt.dialerProxy`, or `proxySettings.tag`), no routing, and the
+config's `dns` (or `-dns` without one). Xray keeps the dialer-proxy lookup and the resolver for domain
+strategies process-wide, so a config with such a chain or a `domainStrategy`/`targetStrategy` is measured
+alone, with no other check running at the same time. Mux is always off, `-fragment` isn't added, and file
+references are refused as above. The warm-up and `-test-rounds` work as with `-test-links`, and so do
+`-test-url`, `-test-timeout`, `-test-concurrency`, `-dns`, `-dns-query-strategy` and `-assets-path`.
+Missing geo categories in the config's `dns` are [dropped](#missing-categories) without a `geo: missing`
+line.
 
 ## Flags
 

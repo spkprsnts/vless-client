@@ -691,6 +691,19 @@ func TestGeoFilterMissingFiles(t *testing.T) {
 	}
 }
 
+// firstCandidateChain is the outbounds of the first candidate selectTestCandidates picks.
+func firstCandidateChain(cfg map[string]any) ([]any, error) {
+	c, err := selectTestCandidates(cfg)
+	if err != nil {
+		return nil, err
+	}
+	all, byTag, err := parseTestOutbounds(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return testOutboundChain(all, byTag, c.outbounds[0])
+}
+
 func TestSelectTestOutbounds(t *testing.T) {
 	tags := func(list []any) []string {
 		var out []string
@@ -701,7 +714,7 @@ func TestSelectTestOutbounds(t *testing.T) {
 	}
 
 	cfg := remnawaveConfig()
-	got, err := selectTestOutbounds(cfg)
+	got, err := firstCandidateChain(cfg)
 	if err != nil || !reflect.DeepEqual(tags(got), []string{"proxy"}) {
 		t.Errorf("selected %v, %v; want [proxy]", tags(got), err)
 	}
@@ -714,7 +727,7 @@ func TestSelectTestOutbounds(t *testing.T) {
 		map[string]any{"tag": "hop2", "protocol": "socks"},
 		map[string]any{"tag": "hop1", "protocol": "vmess", "proxySettings": map[string]any{"tag": "hop2"}},
 	}}
-	got, err = selectTestOutbounds(cfg)
+	got, err = firstCandidateChain(cfg)
 	if err != nil || !reflect.DeepEqual(tags(got), []string{"de", "hop1", "hop2"}) {
 		t.Errorf("selected %v, %v; want [de hop1 hop2]", tags(got), err)
 	}
@@ -727,7 +740,7 @@ func TestSelectTestOutbounds(t *testing.T) {
 		},
 		"no proxy": {map[string]any{"tag": "direct", "protocol": "freedom"}},
 	} {
-		if _, err := selectTestOutbounds(map[string]any{"outbounds": outs}); err == nil {
+		if _, err := firstCandidateChain(map[string]any{"outbounds": outs}); err == nil {
 			t.Errorf("%s: no error", name)
 		}
 	}
@@ -740,7 +753,7 @@ func TestBuildTestConfig(t *testing.T) {
 	proxy["mux"] = map[string]any{"enabled": true, "concurrency": 8}
 	proxy["streamSettings"].(map[string]any)["sockopt"] = map[string]any{"dialerProxy": "direct"}
 
-	xcfg, err := buildTestConfig(cfg, opts)
+	xcfg, err := buildTestConfig(cfg, opts, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -759,7 +772,7 @@ func TestBuildTestConfig(t *testing.T) {
 	}
 
 	delete(cfg, "dns")
-	xcfg, err = buildTestConfig(cfg, opts)
+	xcfg, err = buildTestConfig(cfg, opts, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -768,14 +781,14 @@ func TestBuildTestConfig(t *testing.T) {
 	}
 
 	proxy["streamSettings"].(map[string]any)["tlsSettings"] = map[string]any{"certificates": []any{map[string]any{"keyFile": "/x"}}}
-	if _, err := buildTestConfig(cfg, opts); err == nil || !strings.Contains(err.Error(), "keyFile") {
+	if _, err := buildTestConfig(cfg, opts, 0); err == nil || !strings.Contains(err.Error(), "keyFile") {
 		t.Errorf("error = %v, want keyFile rejected", err)
 	}
 }
 
 func TestBuildTestConfigLoadsInXray(t *testing.T) {
 	writeGeoFiles(t)
-	xcfg, err := buildTestConfig(remnawaveConfig(), linkTestOptions{dns: []string{"8.8.8.8"}})
+	xcfg, err := buildTestConfig(remnawaveConfig(), linkTestOptions{dns: []string{"8.8.8.8"}}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

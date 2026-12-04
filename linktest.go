@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	applog "github.com/xtls/xray-core/app/log"
@@ -34,6 +35,7 @@ type linkTestOptions struct {
 	dns           []string
 	queryStrategy string
 	fragment      map[string]any
+	rounds        int // timed requests after the warm-up, see measureDelay
 }
 
 // linkTestResult is one line of -test-links/-test-configs output. Index is the link's line
@@ -45,31 +47,68 @@ type linkTestResult struct {
 	Error string `json:"error,omitempty"`
 }
 
-// runLinkTests is the -test-links mode: it measures each link's real delay (an HTTP request to
-// opts.url through that server, like v2rayNG's) with up to concurrency checks at a time, and
-// writes one JSON line per link to stdout as soon as its check is done. Checks still running
-// when ctx is canceled are dropped without output.
+// runLinkTests is the -test-links mode: it measures each link's real delay (HTTP requests to
+// opts.url through that server, like v2rayNG's, see measureDelay) with up to concurrency checks
+// at a time, and writes one JSON line per link to stdout as soon as its check is done. Checks
+// still running when ctx is canceled are dropped without output.
 func runLinkTests(ctx context.Context, input io.Reader, concurrency int, opts linkTestOptions, debug bool) error {
 	links, err := readLinkLines(input)
 	if err != nil {
 		return err
 	}
-	jobs := make([]testJob, len(links))
+	var records []testRecord
 	for i, link := range links {
 		if link != "" {
-			jobs[i] = func(ctx context.Context) (time.Duration, error) { return testLink(ctx, link, opts) }
+			records = append(records, testRecord{index: i, jobs: []testJob{
+				func(ctx context.Context) (time.Duration, error) { return testLink(ctx, link, opts) },
+			}})
 		}
 	}
-	runTestJobs(ctx, jobs, concurrency, debug)
+	runTestJobs(ctx, records, concurrency, debug)
 	return nil
 }
 
-// testJob is one check of a -test-links/-test-configs run.
+// testJob is one measurement of a -test-links/-test-configs run.
 type testJob func(context.Context) (time.Duration, error)
 
-// runTestJobs runs jobs with up to concurrency at a time and writes one result line per job to
-// stdout, with the job's position as its index. A nil job is skipped but keeps its index.
-func runTestJobs(ctx context.Context, jobs []testJob, concurrency int, debug bool) {
+// testOutcome is what a testJob returned.
+type testOutcome struct {
+	d   time.Duration
+	err error
+}
+
+// testRecord is one input entry: one output line, from one or more jobs.
+type testRecord struct {
+	index int
+	jobs  []testJob
+	// err is the line for an entry that has nothing to measure (jobs is empty).
+	err error
+	// primary is the job whose error is reported when every job fails (see bestOutcome).
+	primary int
+}
+
+// bestOutcome is a record's result: the lowest delay among the jobs that succeeded, or else the
+// error of job primary (the first one if primary is out of range).
+func bestOutcome(outcomes []testOutcome, primary int) (time.Duration, error) {
+	best := -1
+	for i, o := range outcomes {
+		if o.err == nil && (best < 0 || o.d < outcomes[best].d) {
+			best = i
+		}
+	}
+	if best >= 0 {
+		return outcomes[best].d, nil
+	}
+	if primary < 0 || primary >= len(outcomes) {
+		primary = 0
+	}
+	return 0, outcomes[primary].err
+}
+
+// runTestJobs runs the jobs of all records in one pool of up to concurrency at a time, and writes
+// one result line per record to stdout once all its jobs are done, with the record's index.
+// Records left unfinished when ctx is canceled are not written.
+func runTestJobs(ctx context.Context, records []testRecord, concurrency int, debug bool) {
 	// stdout carries results here, but Xray logs to stdout by default: route its log to stderr
 	// instead, and keep the per-check instances from replacing that (see measureConfig).
 	severity := commlog.Severity_Error
@@ -80,7 +119,14 @@ func runTestJobs(ctx context.Context, jobs []testJob, concurrency int, debug boo
 
 	var outMu sync.Mutex
 	out := json.NewEncoder(os.Stdout)
-	emit := func(r linkTestResult) {
+	emit := func(index int, d time.Duration, err error) {
+		r := linkTestResult{Index: index}
+		if err != nil {
+			r.Error = err.Error()
+		} else {
+			ms := d.Milliseconds()
+			r.MS = &ms
+		}
 		outMu.Lock()
 		defer outMu.Unlock()
 		out.Encode(r)
@@ -89,34 +135,38 @@ func runTestJobs(ctx context.Context, jobs []testJob, concurrency int, debug boo
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
 dispatch:
-	for i, job := range jobs {
-		if job == nil {
+	for _, rec := range records {
+		if len(rec.jobs) == 0 {
+			if rec.err != nil && ctx.Err() == nil {
+				emit(rec.index, 0, rec.err)
+			}
 			continue
 		}
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			break dispatch
-		}
-		wg.Add(1)
-		go func() {
-			defer func() {
-				<-sem
-				wg.Done()
+		outcomes := make([]testOutcome, len(rec.jobs))
+		left := new(atomic.Int32)
+		left.Store(int32(len(rec.jobs)))
+		for j, job := range rec.jobs {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				break dispatch
+			}
+			wg.Add(1)
+			go func() {
+				defer func() {
+					<-sem
+					wg.Done()
+				}()
+				d, err := runTestJob(ctx, job)
+				outcomes[j] = testOutcome{d, err}
+				// The job that finishes last writes the record's line.
+				if left.Add(-1) != 0 || ctx.Err() != nil {
+					return
+				}
+				d, err = bestOutcome(outcomes, rec.primary)
+				emit(rec.index, d, err)
 			}()
-			d, err := runTestJob(ctx, job)
-			if ctx.Err() != nil {
-				return
-			}
-			r := linkTestResult{Index: i}
-			if err != nil {
-				r.Error = err.Error()
-			} else {
-				ms := d.Milliseconds()
-				r.MS = &ms
-			}
-			emit(r)
-		}()
+		}
 	}
 	wg.Wait()
 	if ctx.Err() != nil {
@@ -179,16 +229,62 @@ func testLink(ctx context.Context, link string, opts linkTestOptions) (time.Dura
 	}, opts, "invalid link")
 }
 
+// testInstanceLock keeps a check whose instance depends on xray-core's process-wide dialer
+// state from running alongside others. Every core.New points internet's DNS client and outbound
+// manager at its own instance; dialerProxy chains find their next hop through that outbound
+// manager, and sockopt.domainStrategy/targetStrategy (and freedom's domainStrategy) resolve
+// through that DNS client. With several instances at once those would be some other check's
+// (perhaps already closed), unlike a running Xray, which has only its own. Such checks take the
+// lock exclusively, all others share it.
+var testInstanceLock sync.RWMutex
+
+// needsOwnDialer reports whether the instance of xcfg depends on that process-wide state: it
+// has a chain (more than one outbound) or resolves server addresses through Xray's DNS.
+func needsOwnDialer(xcfg map[string]any) bool {
+	outbounds, _ := xcfg["outbounds"].([]any)
+	if len(outbounds) > 1 {
+		return true
+	}
+	usesStrategy := func(m map[string]any, key string) bool {
+		k, ok := findKey(m, key)
+		if !ok {
+			return false
+		}
+		s := strings.ToLower(asString(m[k]))
+		return s != "" && s != "asis"
+	}
+	for _, o := range outbounds {
+		ob, ok := o.(map[string]any)
+		if !ok {
+			continue
+		}
+		if usesStrategy(ob, "targetStrategy") {
+			return true
+		}
+		if k, ok := findKey(ob, "streamSettings"); ok {
+			if ss, ok := ob[k].(map[string]any); ok {
+				if k, ok := findKey(ss, "sockopt"); ok {
+					if so, ok := ss[k].(map[string]any); ok && usesStrategy(so, "domainStrategy") {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 // measureConfig starts a throwaway Xray instance from xcfg (an Xray JSON config without "log";
-// its first outbound gets all traffic) and times one HTTP request to opts.url through it, from
-// sending the request to receiving the response status. Errors building the instance are
-// prefixed with invalid. Geo entries naming missing categories are dropped (filterGeoConfig).
+// its first outbound gets all traffic) and measures the delay through it with measureDelay.
+// Errors building the instance are prefixed with invalid. Geo entries naming missing categories
+// are dropped (filterGeoConfig).
 func measureConfig(ctx context.Context, xcfg map[string]any, opts linkTestOptions, invalid string) (d time.Duration, err error) {
 	// Entries naming missing geo categories are dropped quietly: each check has its own result
 	// line, and the server is measured all the same.
 	if _, err := filterGeoConfig(xcfg, geoFileCodes); err != nil {
 		return 0, err
 	}
+	own := needsOwnDialer(xcfg)
 	xcfg["log"] = map[string]any{"loglevel": "none", "access": "none"}
 	jsonConfig, err := json.Marshal(xcfg)
 	if err != nil {
@@ -199,6 +295,15 @@ func measureConfig(ctx context.Context, xcfg map[string]any, opts linkTestOption
 		return 0, fmt.Errorf("%s: %v", invalid, err)
 	}
 	config.App = withoutLogApp(config.App)
+
+	// Held until the instance is closed (deferred calls run last to first).
+	if own {
+		testInstanceLock.Lock()
+		defer testInstanceLock.Unlock()
+	} else {
+		testInstanceLock.RLock()
+		defer testInstanceLock.RUnlock()
+	}
 	server, err := core.New(config)
 	if err != nil {
 		return 0, fmt.Errorf("%s: %v", invalid, err)
@@ -208,41 +313,97 @@ func measureConfig(ctx context.Context, xcfg map[string]any, opts linkTestOption
 	}
 	defer server.Close()
 
-	// The outbound's own error (e.g. connection refused) only reaches the HTTP client as EOF,
-	// so collect it on the side, the way Xray's observatory does for its probes.
-	tracker := &outboundError{}
+	return measureDelay(ctx, func() (dialFunc, func() error) {
+		// The outbound's own error (e.g. connection refused) only reaches the HTTP client as
+		// EOF, so collect it on the side, the way Xray's observatory does for its probes.
+		tracker := &outboundError{}
+		return func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dest, err := xnet.ParseDestination(network + ":" + addr)
+			if err != nil {
+				return nil, err
+			}
+			return core.Dial(session.TrackedConnectionError(ctx, tracker), server, dest)
+		}, tracker.get
+	}, opts.url, opts.timeout, opts.rounds)
+}
+
+// dialFunc opens the connection of one HTTP request.
+type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// requestDialer returns the dialer for one request, and a function returning the error the
+// proxy itself ran into on that request, if any.
+type requestDialer func() (dialFunc, func() error)
+
+// Bounds of -test-rounds.
+const (
+	minTestRounds = 1
+	maxTestRounds = 5
+)
+
+// measureDelay measures the delay of the path newDialer opens, the way a request through an
+// already running Xray sees it: a warm-up request first, untimed, so the instance, Xray's DNS
+// cache and any multiplexed transport (xhttp, gRPC, mux) are up as they would be; then rounds
+// timed requests one after another, and the lowest time counts. Each request is a new
+// connection (no keep-alive), like an app's request through the SOCKS5 proxy, and is timed from
+// sending it to receiving the response status. timeout applies to each request on its own. A
+// failed warm-up is the result; if every timed request fails, the last one's error is.
+func measureDelay(ctx context.Context, newDialer requestDialer, url string, timeout time.Duration, rounds int) (time.Duration, error) {
+	if _, err := timeRequest(ctx, newDialer, url, timeout); err != nil {
+		return 0, err
+	}
+	var best time.Duration
+	var lastErr error
+	ok := false
+	for range max(rounds, 1) {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		d, err := timeRequest(ctx, newDialer, url, timeout)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if !ok || d < best {
+			best, ok = d, true
+		}
+	}
+	if !ok {
+		return 0, lastErr
+	}
+	return best, nil
+}
+
+// timeRequest sends one GET to url over a new connection from newDialer and times it from sending
+// the request to receiving the response status. The body isn't read, redirects aren't followed.
+func timeRequest(ctx context.Context, newDialer requestDialer, url string, timeout time.Duration) (time.Duration, error) {
+	dial, proxyErr := newDialer()
+	transport := &http.Transport{DialContext: dial, DisableKeepAlives: true}
+	defer transport.CloseIdleConnections()
 	client := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				dest, err := xnet.ParseDestination(network + ":" + addr)
-				if err != nil {
-					return nil, err
-				}
-				return core.Dial(session.TrackedConnectionError(ctx, tracker), server, dest)
-			},
-			DisableKeepAlives: true,
-		},
+		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, opts.timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, opts.url, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {
 		return 0, err
 	}
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
-		if oerr := tracker.get(); oerr != nil {
-			return 0, errors.New(shortLinkError(oerr))
+		if proxyErr != nil {
+			if oerr := proxyErr(); oerr != nil {
+				return 0, errors.New(shortLinkError(oerr))
+			}
 		}
 		if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
 			return 0, errors.New("timeout")
 		}
 		return 0, errors.New(shortLinkError(err))
 	}
-	d = time.Since(start)
+	d := time.Since(start)
 	resp.Body.Close()
 	return d, nil
 }

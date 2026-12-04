@@ -1685,18 +1685,13 @@ func watchDPIRoute(r routing.Router, socksAddr, checkURL string, interval time.D
 // runTestLinksMode validates the -test-* flags, opens the input of flagName (-test-links or
 // -test-configs) and runs run (runLinkTests or runConfigTests) until it's done or SIGINT/SIGTERM
 // arrives. Every other mode flag is ignored.
-func runTestLinksMode(flagName, path, testURL string, timeoutSec, concurrency int, opts linkTestOptions, debug bool, run func(context.Context, io.Reader, int, linkTestOptions, bool) error) {
-	if u, err := url.Parse(testURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		log.Fatalf("Invalid -test-url %q: want an http:// or https:// URL", testURL)
-	}
-	if timeoutSec <= 0 {
-		log.Fatalf("Invalid -test-timeout %d: must be positive", timeoutSec)
-	}
-	if concurrency <= 0 {
-		log.Fatalf("Invalid -test-concurrency %d: must be positive", concurrency)
+func runTestLinksMode(flagName, path, testURL string, timeoutSec, concurrency, rounds int, opts linkTestOptions, debug bool, run func(context.Context, io.Reader, int, linkTestOptions, bool) error) {
+	if err := validateTestFlags(testURL, timeoutSec, concurrency, rounds); err != nil {
+		log.Fatal(err)
 	}
 	opts.url = testURL
 	opts.timeout = time.Duration(timeoutSec) * time.Second
+	opts.rounds = rounds
 
 	input := io.Reader(os.Stdin)
 	if path != "-" {
@@ -1713,6 +1708,23 @@ func runTestLinksMode(flagName, path, testURL string, timeoutSec, concurrency in
 	if err := run(ctx, input, concurrency, opts, debug); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// validateTestFlags checks the -test-* flags shared by -test-links and -test-configs.
+func validateTestFlags(testURL string, timeoutSec, concurrency, rounds int) error {
+	if u, err := url.Parse(testURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("Invalid -test-url %q: want an http:// or https:// URL", testURL)
+	}
+	if timeoutSec <= 0 {
+		return fmt.Errorf("Invalid -test-timeout %d: must be positive", timeoutSec)
+	}
+	if concurrency <= 0 {
+		return fmt.Errorf("Invalid -test-concurrency %d: must be positive", concurrency)
+	}
+	if rounds < minTestRounds || rounds > maxTestRounds {
+		return fmt.Errorf("Invalid -test-rounds %d: must be %d to %d", rounds, minTestRounds, maxTestRounds)
+	}
+	return nil
 }
 
 // parseHostPort splits addr into a host and numeric port, exiting with a fatal error that
@@ -1768,7 +1780,8 @@ func main() {
 	testLinks := flag.String("test-links", "", "Measure the real delay of each proxy link in this file (one per line, - for stdin), print one JSON line per link to stdout and exit")
 	testConfigs := flag.String("test-configs", "", "Measure the real delay of the proxy outbound of each Xray config in this JSON array file (- for stdin), print one JSON line per config to stdout and exit")
 	testURL := flag.String("test-url", "http://connectivitycheck.gstatic.com/generate_204", "URL requested through each server by -test-links/-test-configs")
-	testTimeout := flag.Int("test-timeout", 5, "Timeout of one -test-links/-test-configs check in seconds")
+	testTimeout := flag.Int("test-timeout", 5, "Timeout of each request of a -test-links/-test-configs check in seconds")
+	testRounds := flag.Int("test-rounds", 2, "Timed requests per -test-links/-test-configs check after an untimed warm-up one (1-5); the lowest time is reported")
 	testConcurrency := flag.Int("test-concurrency", 8, "Number of -test-links/-test-configs checks run at once")
 	configPath := flag.String("config", "config.yaml", "Path to YAML config file (loaded if present; explicit CLI flags override its values)")
 	flag.Parse()
@@ -1831,9 +1844,9 @@ func main() {
 		if *testConfigs != "" {
 			// A config brings its own transport settings: -fragment is not added to it.
 			opts.fragment = nil
-			runTestLinksMode("-test-configs", *testConfigs, *testURL, *testTimeout, *testConcurrency, opts, *debug, runConfigTests)
+			runTestLinksMode("-test-configs", *testConfigs, *testURL, *testTimeout, *testConcurrency, *testRounds, opts, *debug, runConfigTests)
 		} else {
-			runTestLinksMode("-test-links", *testLinks, *testURL, *testTimeout, *testConcurrency, opts, *debug, runLinkTests)
+			runTestLinksMode("-test-links", *testLinks, *testURL, *testTimeout, *testConcurrency, *testRounds, opts, *debug, runLinkTests)
 		}
 		return
 	}
