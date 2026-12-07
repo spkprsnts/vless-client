@@ -22,6 +22,10 @@ import (
 	"github.com/xtls/xray-core/infra/conf/serial"
 )
 
+// measurableDelay is a server delay for tests that need a non-zero measured time: well above the
+// monotonic clock's step (about 0.5ms on Windows), within which a local request can measure as 0.
+const measurableDelay = 2 * time.Millisecond
+
 // delayServer answers request n (from 1) after delays[n-1] (the last delay for later ones).
 func delayServer(t *testing.T, delays ...time.Duration) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
@@ -82,7 +86,7 @@ func TestMeasureDelayWarmUpFails(t *testing.T) {
 }
 
 func TestMeasureDelayRoundsFail(t *testing.T) {
-	srv, _ := delayServer(t, 0)
+	srv, _ := delayServer(t, measurableDelay)
 	var dials atomic.Int32
 	_, err := measureDelay(context.Background(), directDialer(srv, &dials, func(n int) error {
 		if n > 1 {
@@ -423,7 +427,7 @@ func startVLESSServer(t *testing.T, uuid string) int {
 func TestMeasureThroughXray(t *testing.T) {
 	const uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
 	port := startVLESSServer(t, uuid)
-	target, reqs := delayServer(t, 0)
+	target, reqs := delayServer(t, measurableDelay)
 	opts := linkTestOptions{url: target.URL, timeout: 3 * time.Second, dns: []string{"localhost"}, rounds: 2}
 
 	link := fmt.Sprintf("vless://%s@127.0.0.1:%d?security=none&type=tcp&encryption=none", uuid, port)

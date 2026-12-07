@@ -350,7 +350,7 @@ func startFakeDoH(t *testing.T, hang bool) *fakeDoH {
 func TestServerResolveFallback(t *testing.T) {
 	const uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
 	port := startVLESSServer(t, uuid)
-	target, _ := delayServer(t, 0)
+	target, _ := delayServer(t, measurableDelay)
 
 	check := func(name string, r *serverResolve) {
 		t.Helper()
