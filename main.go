@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -79,6 +80,12 @@ type ProxyConfig struct {
 	// TCPUserTimeout is the -tcp-user-timeout in seconds, set only on configs whose TCP
 	// connection to the real server is dialed from this process (see main) - see applySockopt.
 	TCPUserTimeout int
+	// Noise is the -noise finalmask UDP mask, set on the same configs as Fragment - see applyNoise.
+	Noise map[string]any
+	// ResolveStrategy is the sockopt.domainStrategy the server's domain is resolved with through
+	// -server-resolve-doh, set on the same configs as Fragment when Address is a domain - see
+	// serverresolve.go.
+	ResolveStrategy string
 }
 
 // WireGuard config structs
@@ -131,6 +138,9 @@ type FileConfig struct {
 	DPIInterval    *int   `yaml:"dpi_check_interval"`
 	FakeDNS        *bool  `yaml:"fakedns"`
 	Fragment       string `yaml:"fragment"`
+	Noise          string `yaml:"noise"`
+	ResolveDoH     string `yaml:"server_resolve_doh"`
+	ResolveIP      string `yaml:"server_resolve_ip"`
 	TCPUserTimeout *int   `yaml:"tcp_user_timeout"`
 	XrayJSON       string `yaml:"xray_json"`
 	// XrayJSONAlt accepts the flag's own spelling as the key too.
@@ -157,7 +167,7 @@ func loadFileConfig(path string, explicit bool) (*FileConfig, error) {
 
 // applyFileConfig fills flag values from the file config, skipping any flag the user
 // explicitly set on the command line (those always win).
-func applyFileConfig(fc *FileConfig, setFlags map[string]bool, link, wgConfigPath, wgPrivateKey, wgPublicKey, wgPresharedKey, wgEndpoint, wgAddress, listen, httpSep, dnsServers, dnsQueryStrategy, localAddress, directAddress, localSocks5, statsSocket, proxyUser, proxyPass, assetsPath, routeDirect, routeBlock, hcDestination, fragment, dpiSocks, routeDPI, dpiCheck *string, wgMTU, wgKeepAlive, hcInterval, muxConcurrency, dpiCheckInterval, tcpUserTimeout *int, debug, fakeDNS, socks5Chain *bool, xrayJSON *string) {
+func applyFileConfig(fc *FileConfig, setFlags map[string]bool, link, wgConfigPath, wgPrivateKey, wgPublicKey, wgPresharedKey, wgEndpoint, wgAddress, listen, httpSep, dnsServers, dnsQueryStrategy, localAddress, directAddress, localSocks5, statsSocket, proxyUser, proxyPass, assetsPath, routeDirect, routeBlock, hcDestination, fragment, dpiSocks, routeDPI, dpiCheck *string, wgMTU, wgKeepAlive, hcInterval, muxConcurrency, dpiCheckInterval, tcpUserTimeout *int, debug, fakeDNS, socks5Chain *bool, xrayJSON, noise, serverResolveDoH, serverResolveIP *string) {
 	str := func(name string, dst *string, src string) {
 		if !setFlags[name] && src != "" {
 			*dst = src
@@ -210,6 +220,9 @@ func applyFileConfig(fc *FileConfig, setFlags map[string]bool, link, wgConfigPat
 	boolp("socks5-chain", socks5Chain, fc.Socks5Chain)
 	str("xray-json", xrayJSON, fc.XrayJSON)
 	str("xray-json", xrayJSON, fc.XrayJSONAlt)
+	str("noise", noise, fc.Noise)
+	str("server-resolve-doh", serverResolveDoH, fc.ResolveDoH)
+	str("server-resolve-ip", serverResolveIP, fc.ResolveIP)
 }
 
 // Simple INI parser for WireGuard config
@@ -411,6 +424,78 @@ func applyFragment(streamSettings map[string]any, cfg *ProxyConfig) {
 	fm["tcp"] = []any{cfg.Fragment}
 }
 
+// directDialOptions are the flags that only apply to connections dialed straight to the server.
+type directDialOptions struct {
+	fragment, noise map[string]any
+	resolve         *serverResolve
+	queryStrategy   string
+}
+
+// applyDirectDialOptions sets o on the -link cfgs whose connection goes straight onto the network:
+// not to the kernel's own local address (-local-address), and not when the only route is a hop
+// chained through -local-socks5 (chainedOnly; that SOCKS5 proxy also resolves the server address
+// itself). -server-resolve-doh further needs a domain to resolve. It returns the lines to log:
+// warnings, and a note on what -server-resolve-doh does.
+func applyDirectDialOptions(cfgs []*ProxyConfig, chainedOnly bool, o directDialOptions) []string {
+	var warnings []string
+	if o.fragment != nil && !chainedOnly {
+		for _, c := range cfgs {
+			if !isLocalHost(c.Address) {
+				c.Fragment = o.fragment
+			}
+		}
+	}
+	if o.noise != nil && len(cfgs) > 0 {
+		switch {
+		case chainedOnly:
+			warnings = append(warnings, "warning: -noise does not apply to connections chained through -local-socks5 and will be ignored")
+		case !linkUsesUDP(cfgs[0]):
+			warnings = append(warnings, fmt.Sprintf("warning: -noise only applies to UDP transports (hysteria2, mKCP, XHTTP over HTTP/3) and is ignored for this %s link", cfgs[0].Protocol))
+		default:
+			for _, c := range cfgs {
+				if !isLocalHost(c.Address) {
+					c.Noise = o.noise
+				}
+			}
+		}
+	}
+	if o.resolve != nil {
+		if chainedOnly {
+			return append(warnings, "warning: -server-resolve-doh does not apply to connections chained through -local-socks5 (the SOCKS5 proxy resolves the server address) and will be ignored")
+		}
+		strategy := serverResolveStrategy(o.queryStrategy)
+		for _, c := range cfgs {
+			if serverAddressResolvable(c.Address) {
+				c.ResolveStrategy = strategy
+			}
+		}
+		if len(resolveDomains(cfgs)) > 0 {
+			warnings = append(warnings, fmt.Sprintf("Server address: resolved through DoH %s (system resolver if it doesn't answer)", o.resolve.describe()))
+		} else {
+			warnings = append(warnings, "Server address needs no lookup (an IP or the local -local-address): -server-resolve-doh is ignored")
+		}
+	}
+	return warnings
+}
+
+// namedFlag is a flag's name and whether it was given.
+type namedFlag struct {
+	name string
+	set  bool
+}
+
+// xrayJSONIgnored returns the names of the flags in flags that are set: with -xray-json they are
+// ignored with a warning.
+func xrayJSONIgnored(flags []namedFlag) []string {
+	var names []string
+	for _, f := range flags {
+		if f.set {
+			names = append(names, f.name)
+		}
+	}
+	return names
+}
+
 // tcpKeepAliveSeconds is the keepalive idle time and probe interval set alongside
 // TCP_USER_TIMEOUT. xray-core's dialer already enables keepalive, but at 45s/45s.
 const tcpKeepAliveSeconds = 15
@@ -489,7 +574,9 @@ func dnsHijackTagged(outboundTag string) (outbound, rule map[string]any) {
 }
 
 // Generate Xray configuration for WireGuard
-func buildWireGuardXrayConfig(iface *WireGuardInterfaceConfig, peer *WireGuardPeerConfig, listenAddr, httpAddr string, dns []string, dnsQueryStrategy string, debug bool, authUser, authPass, routeDirect, routeBlock, dpiSocks, routeDPI string, fakeDNS bool) ([]byte, error) {
+// noise, if set, is the -noise finalmask UDP mask: Xray's WireGuard outbound dials the peer
+// through its streamSettings' finalmask.
+func buildWireGuardXrayConfig(iface *WireGuardInterfaceConfig, peer *WireGuardPeerConfig, listenAddr, httpAddr string, dns []string, dnsQueryStrategy string, debug bool, authUser, authPass, routeDirect, routeBlock, dpiSocks, routeDPI string, fakeDNS bool, noise map[string]any) ([]byte, error) {
 	logLevel := "error"
 	logAccess := "none"
 	if debug {
@@ -521,15 +608,16 @@ func buildWireGuardXrayConfig(iface *WireGuardInterfaceConfig, peer *WireGuardPe
 		wgSettings["mtu"] = iface.MTU
 	}
 
-	dnsOut, dnsRule := dnsHijack()
-	outbounds := []any{
-		map[string]any{
-			"tag":      "proxy",
-			"protocol": "wireguard",
-			"settings": wgSettings,
-		},
-		dnsOut,
+	wgOutbound := map[string]any{
+		"tag":      "proxy",
+		"protocol": "wireguard",
+		"settings": wgSettings,
 	}
+	if noise != nil {
+		wgOutbound["streamSettings"] = map[string]any{"finalmask": map[string]any{"udp": []any{noise}}}
+	}
+	dnsOut, dnsRule := dnsHijack()
+	outbounds := []any{wgOutbound, dnsOut}
 	geoOutbounds, geoRules, domainStrategy := buildGeoRouting(routeDirect, routeBlock, dpiSocks, routeDPI)
 	outbounds = append(outbounds, geoOutbounds...)
 	routingRules := append([]any{dnsRule}, geoRules...)
@@ -874,7 +962,9 @@ func buildOutbound(cfg *ProxyConfig, tag string, muxConcurrency int) map[string]
 		}
 	}
 	applyFragment(streamSettings, cfg)
+	applyNoise(streamSettings, cfg)
 	applySockopt(streamSettings, cfg)
+	applyResolveStrategy(streamSettings, cfg)
 
 	var settings map[string]any
 	if cfg.Protocol == "trojan" {
@@ -966,6 +1056,8 @@ func buildHysteriaOutbound(cfg *ProxyConfig, tag string) map[string]any {
 	if fm := buildHysteriaFinalMask(cfg.Params); fm != nil {
 		streamSettings["finalmask"] = fm
 	}
+	applyNoise(streamSettings, cfg)
+	applyResolveStrategy(streamSettings, cfg)
 
 	return map[string]any{
 		"tag":      tag,
@@ -1019,7 +1111,7 @@ func buildHysteriaFinalMask(params map[string]string) map[string]any {
 		}
 		udp, _ := fm["udp"].([]any)
 		if !hasMask(udp, "udphop") {
-			fm["udp"] = prependUDPHop(udp, mport, "5-10")
+			fm["udp"] = appendUDPHop(udp, mport, "5-10")
 		}
 	}
 
@@ -1060,10 +1152,12 @@ func hasMask(masks []any, maskType string) bool {
 	return false
 }
 
-// prependUDPHop returns udp with a "udphop" mask added in front — Xray requires it to be the
-// first UDP mask since it does the dialing itself. Mode hops both the local socket and the
-// remote port on every interval, matching Hysteria2's own port hopping.
-func prependUDPHop(udp []any, ports, interval any) []any {
+// appendUDPHop returns udp with a "udphop" mask added at the end. udphop opens the socket itself,
+// so it has to sit right on it, and xray-core reverses the "udp" list (finalmask.NewFinalMask):
+// that's the last entry in the JSON. Put anywhere else, every dial fails with
+// "incorrect index: N *udphop.Config". Mode hops both the local socket and the remote port on
+// every interval, matching Hysteria2's own port hopping.
+func appendUDPHop(udp []any, ports, interval any) []any {
 	hop := map[string]any{
 		"type": "udphop",
 		"settings": map[string]any{
@@ -1072,7 +1166,7 @@ func prependUDPHop(udp []any, ports, interval any) []any {
 			"interval":    interval,
 		},
 	}
-	return append([]any{hop}, udp...)
+	return append(slices.Clone(udp), hop)
 }
 
 // normalizeBandwidth accepts a bare number (interpreted as Mbps, matching the convention used
@@ -1354,7 +1448,7 @@ func migrateLegacyFinalMask(fm map[string]any) {
 				if !ok {
 					interval = 30 // old quicParams.udpHop default
 				}
-				udp = prependUDPHop(udp, hop["ports"], interval)
+				udp = appendUDPHop(udp, hop["ports"], interval)
 			}
 		}
 	}
@@ -1403,7 +1497,8 @@ func setDialerProxy(outbound map[string]any, tag string) {
 }
 
 // Generate Xray configuration. When len(cfgs) > 1, enables load balancing with health checks.
-func buildXrayConfig(cfgs []*ProxyConfig, localSocks5, localSocks5User, localSocks5Pass, listenAddr, httpAddr string, dns []string, dnsQueryStrategy string, debug bool, hcInterval, muxConcurrency int, authUser, authPass, routeDirect, routeBlock, dpiSocks, routeDPI, hcDestination string, fakeDNS, socks5Chain, chainDualRoute bool) ([]byte, error) {
+// resolve, if set, is -server-resolve-doh for the cfgs that have a ResolveStrategy.
+func buildXrayConfig(cfgs []*ProxyConfig, localSocks5, localSocks5User, localSocks5Pass, listenAddr, httpAddr string, dns []string, dnsQueryStrategy string, debug bool, hcInterval, muxConcurrency int, authUser, authPass, routeDirect, routeBlock, dpiSocks, routeDPI, hcDestination string, fakeDNS, socks5Chain, chainDualRoute bool, resolve *serverResolve) ([]byte, error) {
 	logLevel := "error"
 	logAccess := "none"
 	if debug {
@@ -1422,9 +1517,12 @@ func buildXrayConfig(cfgs []*ProxyConfig, localSocks5, localSocks5User, localSoc
 		// preferred by the balancer below; "local" is the same proxy config but chained through
 		// localSocks5 via dialerProxy, used as a fallback if the direct path is unreachable.
 		tags = []string{"local", "direct"}
-		// The chained route goes through the local SOCKS5 hop, which needs no fragmentation.
+		// The chained route goes through the local SOCKS5 hop, which needs no fragmentation or
+		// noise, and the hop resolves the server's address itself.
 		localCfg := *cfgs[0]
 		localCfg.Fragment = nil
+		localCfg.Noise = nil
+		localCfg.ResolveStrategy = ""
 		localOutbound := buildOutbound(&localCfg, "local", muxConcurrency)
 		setDialerProxy(localOutbound, "socks5-chain-out")
 		outbounds = append(outbounds,
@@ -1528,6 +1626,7 @@ func buildXrayConfig(cfgs []*ProxyConfig, localSocks5, localSocks5User, localSoc
 			"rules":          routingRules,
 		}
 	}
+	applyServerResolve(configJSON, resolve, resolveDomains(cfgs))
 
 	return json.MarshalIndent(configJSON, "", "  ")
 }
@@ -1775,6 +1874,9 @@ func main() {
 	dpiCheckInterval := flag.Int("dpi-check-interval", 30, "Seconds between -dpi-check probes")
 	fakeDNS := flag.Bool("fakedns", false, "Serve synthetic IPs for DNS lookups instead of resolving for real, recovering the domain via sniffing for routing (useful for apps/protocols that resolve via IP before connecting)")
 	fragment := flag.String("fragment", "", "Split the TLS ClientHello of direct connections to the server (security=tls/reality): packets,length,delay (e.g. tlshello,100-200,10-20); empty = off")
+	noise := flag.String("noise", "", `Send junk UDP packets before the first packet to the server, against DPI of UDP protocols (hysteria2, mKCP, XHTTP over HTTP/3, WireGuard): a JSON array of Xray finalmask noise items, e.g. [{"rand":"10-20","delay":"10-16"}]; empty = off`)
+	serverResolveDoH := flag.String("server-resolve-doh", "", "Resolve the -link server's domain through this DNS-over-HTTPS server (https://host/dns-query) instead of the system resolver, falling back to the system resolver if it doesn't answer; SNI and Host are not changed. Empty = off")
+	serverResolveIP := flag.String("server-resolve-ip", "", "IP address of the -server-resolve-doh server, so its own name isn't looked up through the system resolver (optional)")
 	tcpUserTimeout := flag.Int("tcp-user-timeout", 30, "Seconds without an ACK after which a TCP connection to the server is dropped (TCP_USER_TIMEOUT), so connections left on a dead network fail fast; applies to vless/trojan links, 0 = off")
 	xrayJSON := flag.String("xray-json", "", "Path to a ready-made Xray client config (one JSON object, as in Remnawave/Marzban JSON subscriptions) run nearly as is: its outbounds, routing, DNS, observatory and mux are kept, its inbounds, log, api, reverse and metrics are replaced or removed")
 	testLinks := flag.String("test-links", "", "Measure the real delay of each proxy link in this file (one per line, - for stdin), print one JSON line per link to stdout and exit")
@@ -1798,7 +1900,8 @@ func main() {
 			link, wgConfigPath, wgPrivateKey, wgPublicKey, wgPresharedKey, wgEndpoint, wgAddress,
 			listen, httpSep, dnsServers, dnsQueryStrategy, localAddress, directAddress, localSocks5, statsSocket, proxyUser, proxyPass,
 			assetsPath, routeDirect, routeBlock, hcDestination, fragment, dpiSocks, routeDPI, dpiCheck,
-			wgMTU, wgKeepAlive, hcInterval, muxConcurrency, dpiCheckInterval, tcpUserTimeout, debug, fakeDNS, socks5Chain, xrayJSON)
+			wgMTU, wgKeepAlive, hcInterval, muxConcurrency, dpiCheckInterval, tcpUserTimeout, debug, fakeDNS, socks5Chain, xrayJSON,
+			noise, serverResolveDoH, serverResolveIP)
 		log.Printf("Loaded config file %s", *configPath)
 	}
 
@@ -1827,6 +1930,24 @@ func main() {
 	if fragmentMask != nil && *link == "" && !testMode && *xrayJSON == "" {
 		log.Println("warning: -fragment only applies to -link (vless/trojan) and will be ignored")
 	}
+	noiseMask, err := parseNoise(*noise)
+	if err != nil {
+		log.Fatal(err)
+	}
+	wgMode := *wgConfigPath != "" || (*wgPrivateKey != "" && *wgPublicKey != "" && *wgEndpoint != "")
+	if noiseMask != nil && *link == "" && !wgMode && !testMode && *xrayJSON == "" {
+		log.Println("warning: -noise only applies to -link and -wg and will be ignored")
+	}
+	resolve, err := parseServerResolve(*serverResolveDoH, *serverResolveIP)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if resolve == nil && strings.TrimSpace(*serverResolveIP) != "" {
+		log.Println("warning: -server-resolve-ip has no effect without -server-resolve-doh and will be ignored")
+	}
+	if resolve != nil && *link == "" && !testMode && *xrayJSON == "" {
+		log.Println("warning: -server-resolve-doh only applies to -link and will be ignored")
+	}
 
 	var dnsList []string
 	for s := range strings.SplitSeq(*dnsServers, ",") {
@@ -1840,10 +1961,13 @@ func main() {
 			dns:           dnsList,
 			queryStrategy: queryStrategy,
 			fragment:      fragmentMask,
+			noise:         noiseMask,
+			serverResolve: resolve,
 		}
 		if *testConfigs != "" {
-			// A config brings its own transport settings: -fragment is not added to it.
-			opts.fragment = nil
+			// A config brings its own transport and DNS settings: -fragment, -noise and
+			// -server-resolve-doh are not added to it.
+			opts.fragment, opts.noise, opts.serverResolve = nil, nil, nil
 			runTestLinksMode("-test-configs", *testConfigs, *testURL, *testTimeout, *testConcurrency, *testRounds, opts, *debug, runConfigTests)
 		} else {
 			runTestLinksMode("-test-links", *testLinks, *testURL, *testTimeout, *testConcurrency, *testRounds, opts, *debug, runLinkTests)
@@ -1876,22 +2000,18 @@ func main() {
 				log.Fatalf("-xray-json cannot be used together with %s", c.name)
 			}
 		}
-		// The config's own routing, transport and balancers take their place.
-		ignored := []struct {
-			name string
-			set  bool
-		}{
+		// The config's own routing, transport, DNS and balancers take their place.
+		for _, name := range xrayJSONIgnored([]namedFlag{
 			{"-route-direct", *routeDirect != ""},
 			{"-route-block", *routeBlock != ""},
 			{"-fragment", fragmentMask != nil},
+			{"-noise", noiseMask != nil},
+			{"-server-resolve-doh", resolve != nil},
 			{"-mux", *muxConcurrency != 0},
 			{"-hc-interval", *hcInterval != 30},
 			{"-hc-destination", *hcDestination != "http://connectivitycheck.gstatic.com/generate_204"},
-		}
-		for _, c := range ignored {
-			if c.set {
-				log.Printf("warning: %s is ignored with -xray-json (the config brings its own)", c.name)
-			}
+		}) {
+			log.Printf("warning: %s is ignored with -xray-json (the config brings its own)", name)
 		}
 		if *tcpUserTimeout < 0 {
 			log.Fatalf("Invalid -tcp-user-timeout %d: must not be negative", *tcpUserTimeout)
@@ -2007,7 +2127,7 @@ func main() {
 			Endpoint:     *wgEndpoint,
 			KeepAlive:    *wgKeepAlive,
 		}
-		jsonConfig, err = buildWireGuardXrayConfig(iface, peer, *listen, *httpSep, dnsList, queryStrategy, *debug, *proxyUser, *proxyPass, *routeDirect, *routeBlock, dpiSocksAddr, routeDPIList, *fakeDNS)
+		jsonConfig, err = buildWireGuardXrayConfig(iface, peer, *listen, *httpSep, dnsList, queryStrategy, *debug, *proxyUser, *proxyPass, *routeDirect, *routeBlock, dpiSocksAddr, routeDPIList, *fakeDNS, noiseMask)
 		if err != nil {
 			log.Fatal("Failed to build WireGuard Xray configuration from flags:", err)
 		}
@@ -2018,7 +2138,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("Failed to parse WireGuard config %s: %v", *wgConfigPath, err)
 		}
-		jsonConfig, err = buildWireGuardXrayConfig(iface, peer, *listen, *httpSep, dnsList, queryStrategy, *debug, *proxyUser, *proxyPass, *routeDirect, *routeBlock, dpiSocksAddr, routeDPIList, *fakeDNS)
+		jsonConfig, err = buildWireGuardXrayConfig(iface, peer, *listen, *httpSep, dnsList, queryStrategy, *debug, *proxyUser, *proxyPass, *routeDirect, *routeBlock, dpiSocksAddr, routeDPIList, *fakeDNS, noiseMask)
 		if err != nil {
 			log.Fatal("Failed to build WireGuard Xray configuration from file:", err)
 		}
@@ -2132,17 +2252,16 @@ func main() {
 			}
 		}
 
-		// Only connections that go straight onto the network: not the kernel's own local
-		// address (-local-address), and not a hop chained through -local-socks5.
-		if fragmentMask != nil && !(*socks5Chain && !chainDualRoute) {
-			for _, c := range cfgs {
-				if !isLocalHost(c.Address) {
-					c.Fragment = fragmentMask
-				}
-			}
+		for _, w := range applyDirectDialOptions(cfgs, *socks5Chain && !chainDualRoute, directDialOptions{
+			fragment:      fragmentMask,
+			noise:         noiseMask,
+			resolve:       resolve,
+			queryStrategy: queryStrategy,
+		}) {
+			log.Println(w)
 		}
 
-		jsonConfig, err = buildXrayConfig(cfgs, parsedLocalSocks5, localSocks5User, localSocks5Pass, *listen, *httpSep, dnsList, queryStrategy, *debug, *hcInterval, *muxConcurrency, *proxyUser, *proxyPass, *routeDirect, *routeBlock, dpiSocksAddr, routeDPIList, *hcDestination, *fakeDNS, *socks5Chain, chainDualRoute)
+		jsonConfig, err = buildXrayConfig(cfgs, parsedLocalSocks5, localSocks5User, localSocks5Pass, *listen, *httpSep, dnsList, queryStrategy, *debug, *hcInterval, *muxConcurrency, *proxyUser, *proxyPass, *routeDirect, *routeBlock, dpiSocksAddr, routeDPIList, *hcDestination, *fakeDNS, *socks5Chain, chainDualRoute, resolve)
 		if err != nil {
 			log.Fatal("Failed to build Xray configuration:", err)
 		}

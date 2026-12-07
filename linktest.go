@@ -35,6 +35,8 @@ type linkTestOptions struct {
 	dns           []string
 	queryStrategy string
 	fragment      map[string]any
+	noise         map[string]any
+	serverResolve *serverResolve
 	rounds        int // timed requests after the warm-up, see measureDelay
 }
 
@@ -214,19 +216,27 @@ func testLink(ctx context.Context, link string, opts linkTestOptions) (time.Dura
 	if err != nil {
 		return 0, fmt.Errorf("invalid link: %v", err)
 	}
-	// Same as -link mode: the SNI defaults to the link's own address, and -fragment applies to
-	// connections that go straight to the server.
+	// Same as -link mode: the SNI defaults to the link's own address, and -fragment, -noise and
+	// -server-resolve-doh apply to connections that go straight to the server.
 	if cfg.Params["sni"] == "" {
 		cfg.Params["sni"] = cfg.Address
 	}
-	if !isLocalHost(cfg.Address) {
-		cfg.Fragment = opts.fragment
-	}
+	// One result line per link: the per-link notes (e.g. -noise on a TCP transport) aren't logged.
+	applyDirectDialOptions([]*ProxyConfig{cfg}, false, directDialOptions{
+		fragment:      opts.fragment,
+		noise:         opts.noise,
+		resolve:       opts.serverResolve,
+		queryStrategy: opts.queryStrategy,
+	})
 	// No mux: it would skew the first connection's time.
-	return measureConfig(ctx, map[string]any{
+	xcfg := map[string]any{
 		"dns":       buildDNS(opts.dns, opts.queryStrategy),
 		"outbounds": []any{buildOutbound(cfg, "proxy", 0)},
-	}, opts, "invalid link")
+	}
+	// The resolving goes through xray-core's process-wide DNS client, so such a check runs alone
+	// (needsOwnDialer sees the sockopt.domainStrategy).
+	applyServerResolve(xcfg, opts.serverResolve, resolveDomains([]*ProxyConfig{cfg}))
+	return measureConfig(ctx, xcfg, opts, "invalid link")
 }
 
 // testInstanceLock keeps a check whose instance depends on xray-core's process-wide dialer

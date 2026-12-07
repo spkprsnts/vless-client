@@ -104,6 +104,28 @@ A few more link params for VLESS/Trojan, matching the short names Xray's own cod
 ./vless-client -link "vless://UUID@host:443?security=tls&sni=host.example.com" -listen 127.0.0.1:1080 -fragment "tlshello,100-200,10-20"
 ```
 
+**Resolving the server address through DoH:** `-server-resolve-doh <url>` (or `server_resolve_doh:` in YAML) looks the proxy server's domain up through that DNS-over-HTTPS server instead of the system resolver, which the ISP may tamper with or block. `-server-resolve-ip <ip>` (`server_resolve_ip:`, optional) is the IP of that DoH server, so its own name isn't looked up through the system resolver either; it isn't needed when the URL has an IP in it. Only the server's address is resolved this way, everything else keeps using `-dns`; a server given by IP needs nothing.
+
+```bash
+./vless-client -link "vless://UUID@vpn.example.com:443?security=reality&sni=www.microsoft.com&pbk=...&type=tcp&encryption=none" -listen 127.0.0.1:1080 \
+  -server-resolve-doh https://common.dot.dns.yandex.net/dns-query -server-resolve-ip 77.88.8.8
+```
+
+How it works: the proxy outbound dials with `sockopt.domainStrategy` (`UseIPv4v6`: A records, AAAA only if there are none; `UseIPv4`/`UseIPv6` with that `-dns-query-strategy`), so Xray resolves the domain right before opening the socket. Xray's DNS gets one extra server, `https+local://…` (queried directly, not through the tunnel), for `full:<server domain>` only (`skipFallback`, `finalQuery`). With `-server-resolve-ip` it's `https://…` instead, and its connection is routed to a `freedom` outbound with `redirect` to that IP (Xray's `+local` DoH ignores `dns.hosts`); the DoH TLS handshake still uses the URL's host name as SNI. The SNI, `Host` and every other setting of the connection to the server are unchanged: only the socket's address is.
+
+If the DoH server doesn't answer, the lookup gives up after 1.5 s (up to twice, A then AAAA) and the server's domain is looked up by the system resolver as without the flag, so the connection still works, only slower to open while the DoH server is unreachable; a refused connection fails over at once. Successful answers are cached for their TTL.
+
+It applies to `-link` (vless, trojan and hysteria2, the `-direct-address` route included) and `-test-links`. A loopback `-local-address` and connections chained through `-local-socks5` with `-socks5-chain` are left alone (the SOCKS5 proxy resolves the address), with a warning in the latter case; `-xray-json` ignores it with a warning. A bad URL or IP is a startup error.
+
+**Noise:** `-noise <json>` (or `noise:` in YAML) sends junk UDP packets before the first packet to the server, against DPI of UDP protocols. The value is a JSON array of Xray noise items, exactly the `noise` field of Xray's finalmask `noise` UDP mask: `rand` (random packet of that many bytes, a range), `randRange` (byte value range, default `0-255`), `type` + `packet` (`array`, `str`, `hex` or `base64` data), `delay` (ms after that packet, a range). `{"type":"rand","packet":"10-20"}`, the old Freedom `noises` spelling, is accepted too and turned into `{"rand":"10-20"}`. The value is checked at startup the way Xray builds it.
+
+```bash
+./vless-client -link "hysteria2://auth@host:443?sni=host.example.com" -listen 127.0.0.1:1080 -noise '[{"rand":"10-20","delay":"10-16"}]'
+./vless-client -wg wg0.conf -listen 127.0.0.1:1080 -noise '[{"type":"str","packet":"hello","delay":"5"},{"type":"hex","packet":"deadbeef"}]'
+```
+
+It adds a `{"type":"noise","settings":{"noise":[...]}}` mask to `finalmask.udp` of the connections that run over UDP: Hysteria2, mKCP, XHTTP over HTTP/3 (`security=tls&alpn=h3`) and WireGuard (`-wg`/`-wg-*`). TCP transports (plain TCP, WS, gRPC, HTTPUpgrade, XHTTP over HTTP/1.1 or 2) are left alone with a warning. The mask goes after the other UDP masks of the link (`salamander`, `mkcp-legacy`, `header-custom`) and before `udphop`, so its packets go onto the wire as they are, ahead of the first real packet to each destination, while the real packets are still obfuscated as before. A link that brings its own `noise` mask via `fm=` keeps it. It applies to `-link`, `-wg` and `-test-links`, not to a loopback `-local-address` or `-socks5-chain` connections, and `-xray-json` ignores it with a warning.
+
 **Dead-connection timeout:** `-tcp-user-timeout SECONDS` (default `30`, `0` = off; `tcp_user_timeout:` in YAML) sets `TCP_USER_TIMEOUT` on the TCP connections this client opens to the server (Xray's `sockopt.tcpUserTimeout`, plus TCP keepalive at 15s idle / 15s interval so an idle connection is checked too). When the network changes under a connection (Wi-Fi to mobile, a Wi-Fi without Internet) the old socket can silently keep sending into the void for ~15 minutes, and with `-mux` everything shares that one socket. With this option the connection is dropped after the timeout without an ACK and Xray redials. It applies to vless/trojan links (the `-direct-address` route and the `-socks5-chain` outbound too, which keeps its `dialerProxy`). Hysteria2 and mKCP are UDP, and loopback `-local-address` hops, `-route-direct` traffic and `-test-links` are left alone. Linux/Android only.
 
 ### mKCP
@@ -175,7 +197,7 @@ For anything beyond that (receive-window tuning, etc.), pass the raw Xray `final
 ./vless-client -link "hysteria2://auth@host:443?fm=%7B%22udp%22%3A%5B%7B%22type%22%3A%22udphop%22%2C%22settings%22%3A%7B%22mode%22%3A%22intervalLocal%2CintervalRemote%22%2C%22remotePorts%22%3A%2220000-30000%22%2C%22interval%22%3A%225-10%22%7D%7D%5D%7D" -listen 127.0.0.1:1080
 ```
 
-`fm=` is authoritative for whichever sub-blocks (`udp`, `quicParams`) it defines; `obfs=`/`up=`/`down=`/`congestion=` only fill in the parts it leaves unset. `mport=` still adds a `udphop` mask (it must be the first UDP mask) unless `fm=` already has one. The old `quicParams.udpHop` form from older panels is converted to a `udphop` mask automatically.
+`fm=` is authoritative for whichever sub-blocks (`udp`, `quicParams`) it defines; `obfs=`/`up=`/`down=`/`congestion=` only fill in the parts it leaves unset. `mport=` still adds a `udphop` mask unless `fm=` already has one. It goes last in the `udp` list: udphop opens the socket itself, and Xray applies the list in reverse, so the last entry is the one right on the socket (with `udphop` anywhere else every dial fails with `incorrect index`). A `udp` list brought by `fm=` is used as it is, so put `udphop` last there. The old `quicParams.udpHop` form from older panels is converted to a `udphop` mask automatically.
 
 ### VLESS — dual route with local SOCKS5 upstream
 
@@ -454,7 +476,7 @@ are dropped without output and the process exits.
 | `-test-rounds` | `2` | Timed requests after the warm-up (`1` to `5`); the lowest time is reported |
 | `-test-concurrency` | `8` | Number of checks run at once |
 
-`-dns`, `-dns-query-strategy`, `-fragment` and `-assets-path` apply here too. Every other mode, routing
+`-dns`, `-dns-query-strategy`, `-fragment`, `-noise`, `-server-resolve-doh`/`-server-resolve-ip` and `-assets-path` apply here too (a link resolved through DoH is measured alone, like a config with a `domainStrategy`, see below). Every other mode, routing
 and proxy flag is ignored, and Mux is always off so it doesn't skew the first connection's time.
 
 ## Ready-made Xray config
@@ -526,7 +548,7 @@ of outbounds, the default outbound's tag and whether there are balancers.
 |---|---|
 | Work as usual | `-listen`, `-http`, `-proxy-user`/`-proxy-pass`, `-stats-socket`, `-assets-path`, `-debug`, `-dpi-socks`/`-route-dpi`/`-dpi-check`/`-dpi-check-interval`, `-fakedns`, `-tcp-user-timeout` |
 | Used only if the config doesn't set it | `-dns` (only without a `dns` section), `-dns-query-strategy` (only without `dns.queryStrategy`); `-fakedns` puts `fakedns` first in the config's `dns.servers` |
-| Ignored with a warning | `-route-direct`, `-route-block`, `-fragment`, `-mux`, `-hc-interval`, `-hc-destination` |
+| Ignored with a warning | `-route-direct`, `-route-block`, `-fragment`, `-noise`, `-server-resolve-doh`, `-mux`, `-hc-interval`, `-hc-destination` |
 | Fatal error | `-link`, `-wg`/`-wg-*`, `-local-socks5`, `-local-address`, `-direct-address`, `-socks5-chain` |
 
 `-tcp-user-timeout` is applied to `vless`, `vmess`, `trojan` and `shadowsocks` outbounds (except over mKCP)
@@ -570,7 +592,7 @@ outbound (or of the first candidate when that outbound isn't one of them). Each 
 plus the outbounds it's dialed through (`sockopt.dialerProxy`, or `proxySettings.tag`), no routing, and the
 config's `dns` (or `-dns` without one). Xray keeps the dialer-proxy lookup and the resolver for domain
 strategies process-wide, so a config with such a chain or a `domainStrategy`/`targetStrategy` is measured
-alone, with no other check running at the same time. Mux is always off, `-fragment` isn't added, and file
+alone, with no other check running at the same time. Mux is always off, `-fragment`, `-noise` and `-server-resolve-doh` aren't added, and file
 references are refused as above. The warm-up and `-test-rounds` work as with `-test-links`, and so do
 `-test-url`, `-test-timeout`, `-test-concurrency`, `-dns`, `-dns-query-strategy` and `-assets-path`.
 Missing geo categories in the config's `dns` are [dropped](#missing-categories) without a `geo: missing`
@@ -601,6 +623,9 @@ line.
 | `-dns-query-strategy` | | `UseIP`, `UseIPv4` or `UseIPv6`; empty keeps Xray's default (`UseIP`). See [DNS](#dns) |
 | `-fakedns` | `false` | Hand out synthetic IPs instead of resolving for real; see [DNS](#dns) |
 | `-fragment` | | Split the TLS ClientHello of direct connections: `packets,length,delay` (e.g. `tlshello,100-200,10-20`); see [TLS fragmentation](#more-tlsrealitytcp-parameters) |
+| `-noise` | | Junk UDP packets before the first packet to the server (hysteria2, mKCP, XHTTP/3, WireGuard): a JSON array of Xray noise items, e.g. `[{"rand":"10-20","delay":"10-16"}]`; see [Noise](#more-tlsrealitytcp-parameters) |
+| `-server-resolve-doh` | | Resolve the `-link` server's domain through this DoH URL (`https://…/dns-query`), falling back to the system resolver; SNI/Host unchanged. See [Resolving the server address through DoH](#more-tlsrealitytcp-parameters) |
+| `-server-resolve-ip` | | IP of the `-server-resolve-doh` server (optional) |
 | `-tcp-user-timeout` | `30` | Seconds without an ACK before a TCP connection to the server is dropped (`0` = off); see [Dead-connection timeout](#more-tlsrealitytcp-parameters) |
 | `-stats-socket` | | Abstract Unix socket name for stats/status/check (Android/Linux only) |
 | `-hc-interval` | `30` | Health check interval in seconds (dual-route mode) |

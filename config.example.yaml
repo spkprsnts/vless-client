@@ -23,6 +23,13 @@ fakedns: false                  # hand out synthetic IPs instead of resolving fo
                                  # apps/protocols that resolve via IP before connecting.
 fragment: ""                    # split the TLS ClientHello of direct connections to the server:
                                  # "packets,length,delay", e.g. "tlshello,100-200,10-20"; empty = off
+noise: ""                       # junk UDP packets before the first packet to the server (hysteria2,
+                                 # mKCP, XHTTP/3, WireGuard): JSON array of Xray noise items, e.g.
+                                 # '[{"rand":"10-20","delay":"10-16"}]'; empty = off
+server_resolve_doh: ""          # resolve the link's server domain through this DoH URL instead of the
+                                 # system resolver (falls back to it), e.g.
+                                 # "https://common.dot.dns.yandex.net/dns-query"; empty = off
+server_resolve_ip: ""           # IP of the server_resolve_doh server, e.g. "77.88.8.8" (optional)
 tcp_user_timeout: 30            # seconds without an ACK before a TCP connection to the server is
                                  # dropped, so connections stranded by a network change fail fast;
                                  # vless/trojan only, 0 = off
@@ -47,8 +54,8 @@ mux: 0                          # mux concurrency; 0 disables. Not applicable to
 # --- Mode: ready-made Xray config (e.g. one entry of a Remnawave/Marzban JSON subscription) ---
 # Its outbounds, routing, balancers, observatory and DNS are used as they are; its inbounds, log,
 # api, reverse and metrics are replaced or removed. Can't be combined with link, wg*, local_socks5,
-# local_address, direct_address or socks5_chain; route_direct, route_block, fragment, mux and
-# hc_* are ignored. See README, "Ready-made Xray config".
+# local_address, direct_address or socks5_chain; route_direct, route_block, fragment, noise,
+# server_resolve_doh, mux and hc_* are ignored. See README, "Ready-made Xray config".
 xray_json: ""                   # path to a file with one JSON object
 
 # --- Mode: WireGuard (inline keys; takes priority over "wg" file below) ---
