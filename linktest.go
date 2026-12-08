@@ -234,8 +234,10 @@ func testLink(ctx context.Context, link string, opts linkTestOptions) (time.Dura
 		"outbounds": []any{buildOutbound(cfg, "proxy", 0)},
 	}
 	// The resolving goes through xray-core's process-wide DNS client, so such a check runs alone
-	// (needsOwnDialer sees the sockopt.domainStrategy).
-	applyServerResolve(xcfg, opts.serverResolve, resolveDomains([]*ProxyConfig{cfg}))
+	// (needsOwnDialer sees the sockopt.domainStrategy). There's no warm-up here: each check is its
+	// own instance, and its untimed warm-up request makes the first lookup, with the ordinary
+	// timeout, falling back to the system resolver as in -link mode if DoH doesn't answer in time.
+	applyServerResolve(xcfg, opts.serverResolve, resolveDomains([]*ProxyConfig{cfg}), serverResolveTimeoutMs)
 	return measureConfig(ctx, xcfg, opts, "invalid link")
 }
 

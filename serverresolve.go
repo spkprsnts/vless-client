@@ -1,10 +1,19 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
+	"sort"
 	"strings"
+	"sync"
+	"time"
+
+	core "github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 // -server-resolve-doh / -server-resolve-ip: the proxy server's domain is looked up through a
@@ -19,9 +28,13 @@ import (
 //   - Xray's DNS gets one extra server for "full:<server domain>" only: skipFallback keeps it out
 //     of the lookups of every other domain, finalQuery keeps the -dns servers (which are queried
 //     through the tunnel, the very thing being dialed) out of the server domain's lookup.
-//   - If the DoH server doesn't answer (it's tried for serverResolveTimeoutMs, see below), the
-//     lookup fails, and since the strategy is a UseIP* one, not ForceIP*, DialSystem goes on
-//     with the domain itself, which the system resolver looks up: the same as without the flag.
+//   - If the DoH server doesn't answer in time (see serverResolveTimeoutMs), the lookup fails,
+//     and since the strategy is a UseIP* one, not ForceIP*, DialSystem goes on with the domain
+//     itself, which the system resolver looks up: the same as without the flag.
+//   - In -link mode the lookup is warmed up as soon as Xray has started (see serverWarmup): the
+//     very first DoH query has to open the TCP, TLS and HTTP/2 connection, which a mobile network
+//     often can't do within the ordinary timeout, and that first connection to the server is the
+//     one that matters most.
 //
 // Without a bootstrap IP the server is "https+local://...": Xray's DoH client dials it directly
 // (not through the tunnel), looking its name up with the system resolver. "dns.hosts" doesn't
@@ -38,13 +51,22 @@ const (
 	serverResolveDNSTag = "server-resolve-dns"
 	serverResolveOutTag = "server-resolve-out"
 
-	// serverResolveTimeoutMs bounds one query to the DoH server (Xray's default is 4000). A failed
-	// lookup isn't cached, so while the DoH server doesn't answer at all every new connection to
-	// the proxy server waits this long (twice with UseIPv4v6, which asks for AAAA after A fails)
-	// before the system resolver takes over; a refused connection fails at once. A first query
-	// needs the TCP, TLS and HTTP/2 round trips, later ones reuse the connection, and answers are
-	// cached for their TTL.
+	// serverResolveTimeoutMs is how long a connection to the proxy server waits for the DoH
+	// lookup of its address before the system resolver takes over. It's meant for warm queries,
+	// which reuse the open DoH connection (one round trip; answers are cached for their TTL): the
+	// cold first query, which also needs the TCP, TLS and HTTP/2 round trips, is the warm-up's
+	// (serverResolveWarmupMs). A failed lookup isn't cached; while the DoH server doesn't answer
+	// at all, new connections wait this long once (in -link mode, then not at all until it
+	// answers again, see serverResolveDNS), a refused connection fails over at once.
+	//
+	// In -test-links, which has no warm-up, it's the DoH server's own timeout in Xray's config.
 	serverResolveTimeoutMs = 1500
+
+	// serverResolveWarmupMs bounds the warm-up (see serverWarmup), the cold query included. In
+	// -link mode it's also the DoH server's timeoutMs in Xray's config, so any query to it,
+	// including one that has to reconnect after the DoH connection was closed, gets this long to
+	// fill the cache, while the connection that asked stops waiting after serverResolveTimeoutMs.
+	serverResolveWarmupMs = 4500
 )
 
 // serverResolve is a validated -server-resolve-doh/-server-resolve-ip pair.
@@ -144,10 +166,11 @@ func resolveDomains(cfgs []*ProxyConfig) []string {
 }
 
 // applyServerResolve adds r's DNS server for domains to xcfg's "dns" section (after the servers
-// already there, so the first one stays Xray's default for domains no server matches) and, with a
-// bootstrap IP, the freedom outbound and the routing rule (first, so nothing else catches the
-// queries) that take the DoH connection to that IP. It does nothing if domains is empty.
-func applyServerResolve(xcfg map[string]any, r *serverResolve, domains []string) {
+// already there, so the first one stays Xray's default for domains no server matches), with
+// timeoutMs as its query timeout, and, with a bootstrap IP, the freedom outbound and the routing
+// rule (first, so nothing else catches the queries) that take the DoH connection to that IP. It
+// does nothing if domains is empty.
+func applyServerResolve(xcfg map[string]any, r *serverResolve, domains []string, timeoutMs int) {
 	if r == nil || len(domains) == 0 {
 		return
 	}
@@ -160,7 +183,7 @@ func applyServerResolve(xcfg map[string]any, r *serverResolve, domains []string)
 		"domains":      full,
 		"skipFallback": true,
 		"finalQuery":   true,
-		"timeoutMs":    serverResolveTimeoutMs,
+		"timeoutMs":    timeoutMs,
 	}
 	if r.ip == "" {
 		u.Scheme = "https+local"
@@ -205,4 +228,230 @@ func applyServerResolve(xcfg map[string]any, r *serverResolve, domains []string)
 		"inboundTag":  []string{serverResolveDNSTag},
 		"outboundTag": serverResolveOutTag,
 	}}, rules...)
+}
+
+// Warm-up (-link mode).
+//
+// The DoH server's timeoutMs in Xray's config is serverResolveWarmupMs: Xray's DNS has no way to
+// give one query more time than another, and its HTTP/2 client dials with the context of the
+// query that started the dial, so a cold dial is cut off when that query times out. The shorter
+// wait of an ordinary connection is serverResolveDNS's instead: it stands in for Xray's DNS client
+// in xray-core's dialer (internet.InitSystemDialer, the same process-wide hook core.New sets) and
+// passes every lookup through, except those of the proxy server's domains, which it bounds.
+//
+// Xray's DNS runs one query per domain and address family at a time (a singleflight) and caches
+// the answer, so a connection that comes while the warm-up's query is under way doesn't start a
+// query of its own: it waits for the warm-up's answer.
+
+// errServerResolveTimeout is the lookup error of a connection that stopped waiting for DoH; the
+// dialer logs it (no address in it) and goes on with the system resolver.
+var errServerResolveTimeout = errors.New("server address: no DoH answer in time, using the system resolver")
+
+// serverResolveDNS is Xray's DNS client as xray-core's dialer sees it with -server-resolve-doh in
+// -link mode (see above).
+type serverResolveDNS struct {
+	dns.Client // the instance's own (Xray's DNS app)
+
+	domains  map[string]*serverDomain // lower case, no trailing dot
+	deadline time.Time                // end of the warm-up
+	done     chan struct{}            // closed when the warm-up is over
+}
+
+// serverDomain is the state of one proxy server domain resolved through DoH.
+type serverDomain struct {
+	name     string
+	strategy string // sockopt.domainStrategy, see serverResolveStrategy
+
+	mu sync.Mutex
+	// stalled: the last lookup didn't get an answer in time, so connections don't wait for DoH
+	// until it answers again. probing: a lookup is under way to find out (one at a time).
+	stalled, probing bool
+}
+
+func (d *serverDomain) setStalled(v bool) {
+	d.mu.Lock()
+	d.stalled = v
+	d.mu.Unlock()
+}
+
+// newServerWarmup installs serverResolveDNS for the server domains of cfgs (those with a
+// ResolveStrategy) into xray-core's dialer, for server, a new instance (core.New) not yet started.
+// The warm-up's time starts now; run it with start once the instance has started. It returns nil,
+// and changes nothing, if no domain is resolved through DoH.
+func newServerWarmup(server *core.Instance, cfgs []*ProxyConfig) *serverResolveDNS {
+	client, _ := server.GetFeature(dns.ClientType()).(dns.Client)
+	if client == nil {
+		return nil
+	}
+	w := &serverResolveDNS{
+		Client:   client,
+		domains:  map[string]*serverDomain{},
+		deadline: time.Now().Add(serverResolveWarmupMs * time.Millisecond),
+		done:     make(chan struct{}),
+	}
+	for _, c := range cfgs {
+		key := strings.ToLower(strings.TrimSuffix(c.Address, "."))
+		if c.ResolveStrategy == "" || w.domains[key] != nil {
+			continue
+		}
+		w.domains[key] = &serverDomain{name: c.Address, strategy: c.ResolveStrategy}
+	}
+	if len(w.domains) == 0 {
+		return nil
+	}
+	obm, _ := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	internet.InitSystemDialer(w, obm)
+	return w
+}
+
+// LookupIP implements dns.Client. A proxy server domain's lookup waits serverResolveTimeoutMs, or
+// while the warm-up is under way, until it's over (its answer is this lookup's, see above). When a
+// lookup has timed out, the following ones don't wait at all until DoH answers again: one of them
+// at a time still asks, in the background, and its answer, cached, ends that.
+func (w *serverResolveDNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+	d := w.domains[strings.ToLower(strings.TrimSuffix(domain, "."))]
+	if d == nil {
+		return w.Client.LookupIP(domain, option)
+	}
+	wait := serverResolveTimeoutMs * time.Millisecond
+	select {
+	case <-w.done:
+	default:
+		if left := time.Until(w.deadline); left > wait {
+			wait = left
+		}
+	}
+	d.mu.Lock()
+	probe := d.stalled
+	if probe && d.probing {
+		d.mu.Unlock()
+		return nil, 0, errServerResolveTimeout
+	}
+	d.probing = d.probing || probe
+	d.mu.Unlock()
+
+	type answer struct {
+		ips []net.IP
+		ttl uint32
+		err error
+	}
+	ch := make(chan answer, 1)
+	start := time.Now()
+	go func() {
+		ips, ttl, err := w.Client.LookupIP(domain, option)
+		d.mu.Lock()
+		// An answer, or an error that came quickly (DoH refused, no such record): DoH responds.
+		if err == nil || time.Since(start) < serverResolveTimeoutMs*time.Millisecond {
+			d.stalled = false
+		}
+		if probe {
+			d.probing = false
+		}
+		d.mu.Unlock()
+		ch <- answer{ips, ttl, err}
+	}()
+	if probe {
+		return nil, 0, errServerResolveTimeout
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case a := <-ch:
+		return a.ips, a.ttl, a.err
+	case <-timer.C:
+		d.setStalled(true)
+		return nil, 0, errServerResolveTimeout
+	}
+}
+
+// warmUpOptions are the queries xray-core's dialer makes for strategy (internet.LookupForIP),
+// in its order: the warm-up asks the same, so they share the query and its cached answer.
+func warmUpOptions(strategy string) []dns.IPOption {
+	v4, v6 := dns.IPOption{IPv4Enable: true}, dns.IPOption{IPv6Enable: true}
+	switch strategy {
+	case "UseIPv4":
+		return []dns.IPOption{v4}
+	case "UseIPv6":
+		return []dns.IPOption{v6}
+	}
+	return []dns.IPOption{v4, v6}
+}
+
+// start runs the warm-up in the background: each server domain is looked up through Xray's DNS,
+// as a connection to it would be, so the DoH connection is open and the answer cached when the
+// first one comes. When it's over (all answered, or serverResolveWarmupMs is up) one line goes to
+// logf: serverWarmupOK or serverWarmupFailed, never with an address that was looked up.
+func (w *serverResolveDNS) start(logf func(format string, args ...any)) {
+	if w == nil {
+		return
+	}
+	go w.warmUp(logf)
+}
+
+// The warm-up's log line, the one the app may parse: the time in ms, and for a failure the reason
+// ("<domain>: <error>", several joined by "; "). The domain is the -link server's.
+const (
+	serverWarmupOK     = "Server address: DoH warm-up done in %d ms"
+	serverWarmupFailed = "Server address: DoH warm-up failed in %d ms, falling back to system DNS: %s"
+)
+
+func (w *serverResolveDNS) warmUp(logf func(format string, args ...any)) {
+	start := time.Now()
+	type result struct {
+		d   *serverDomain
+		err error
+	}
+	results := make(chan result, len(w.domains))
+	pending := map[*serverDomain]bool{}
+	for _, d := range w.domains {
+		pending[d] = true
+		go func() {
+			var err error
+			for _, opt := range warmUpOptions(d.strategy) {
+				if _, _, err = w.Client.LookupIP(d.name, opt); err == nil {
+					break
+				}
+			}
+			results <- result{d, err}
+		}()
+	}
+
+	var failed []string
+	timer := time.NewTimer(time.Until(w.deadline))
+	defer timer.Stop()
+wait:
+	for len(pending) > 0 {
+		select {
+		case r := <-results:
+			delete(pending, r.d)
+			if r.err != nil {
+				failed = append(failed, r.d.name+": "+warmUpError(r.err))
+			}
+		case <-timer.C:
+			for d := range pending {
+				d.setStalled(true)
+				failed = append(failed, fmt.Sprintf("%s: no answer in %d ms", d.name, serverResolveWarmupMs))
+			}
+			break wait
+		}
+	}
+	close(w.done)
+
+	ms := time.Since(start).Milliseconds()
+	if len(failed) == 0 {
+		logf(serverWarmupOK, ms)
+		return
+	}
+	sort.Strings(failed)
+	logf(serverWarmupFailed, ms, strings.Join(failed, "; "))
+}
+
+// warmUpError is err, a failed lookup's, for the log line: its innermost cause, which is the
+// telling part of Xray's nested "app/dns: ... > ..." errors (they don't carry answers).
+func warmUpError(err error) string {
+	s := err.Error()
+	if i := strings.LastIndex(s, " > "); i >= 0 {
+		s = s[i+3:]
+	}
+	return s
 }

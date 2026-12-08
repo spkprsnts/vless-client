@@ -173,7 +173,7 @@ func TestServerResolveConfig(t *testing.T) {
 		"domains":      []any{"full:vpn.example.com"},
 		"skipFallback": true,
 		"finalQuery":   true,
-		"timeoutMs":    float64(serverResolveTimeoutMs),
+		"timeoutMs":    float64(serverResolveWarmupMs),
 	}
 	if !reflect.DeepEqual(servers[1], want) {
 		t.Errorf("DoH server = %v, want %v", servers[1], want)
@@ -274,7 +274,7 @@ func TestServerResolveTestLinks(t *testing.T) {
 	cfg, _ := parseProxyLink("hy2://pass@vpn.example.com:443?sni=vpn.example.com")
 	applyDirectDialOptions([]*ProxyConfig{cfg}, false, directDialOptions{resolve: r})
 	xcfg := map[string]any{"dns": buildDNS([]string{"8.8.8.8"}, ""), "outbounds": []any{buildOutbound(cfg, "proxy", 0)}}
-	applyServerResolve(xcfg, r, resolveDomains([]*ProxyConfig{cfg}))
+	applyServerResolve(xcfg, r, resolveDomains([]*ProxyConfig{cfg}), serverResolveTimeoutMs)
 	// Hysteria2 dials through sockopt too.
 	if v := dig(xcfg["outbounds"].([]any)[0], "streamSettings", "sockopt", "domainStrategy"); v != "UseIPv4v6" {
 		t.Errorf("hysteria2: domainStrategy = %v", v)
@@ -361,7 +361,7 @@ func TestServerResolveFallback(t *testing.T) {
 		cfg.ResolveStrategy = serverResolveStrategy("")
 		// -dns is never asked for the server's domain (finalQuery), so this one isn't either.
 		xcfg := map[string]any{"dns": buildDNS([]string{"192.0.2.1"}, ""), "outbounds": []any{buildOutbound(cfg, "proxy", 0)}}
-		applyServerResolve(xcfg, r, []string{"localhost"})
+		applyServerResolve(xcfg, r, []string{"localhost"}, serverResolveTimeoutMs)
 		opts := linkTestOptions{url: target.URL, timeout: 10 * time.Second, rounds: 1}
 		start := time.Now()
 		if d, err := measureConfig(context.Background(), xcfg, opts, "invalid"); err != nil || d <= 0 {

@@ -113,7 +113,16 @@ A few more link params for VLESS/Trojan, matching the short names Xray's own cod
 
 How it works: the proxy outbound dials with `sockopt.domainStrategy` (`UseIPv4v6`: A records, AAAA only if there are none; `UseIPv4`/`UseIPv6` with that `-dns-query-strategy`), so Xray resolves the domain right before opening the socket. Xray's DNS gets one extra server, `https+local://…` (queried directly, not through the tunnel), for `full:<server domain>` only (`skipFallback`, `finalQuery`). With `-server-resolve-ip` it's `https://…` instead, and its connection is routed to a `freedom` outbound with `redirect` to that IP (Xray's `+local` DoH ignores `dns.hosts`); the DoH TLS handshake still uses the URL's host name as SNI. The SNI, `Host` and every other setting of the connection to the server are unchanged: only the socket's address is.
 
-If the DoH server doesn't answer, the lookup gives up after 1.5 s (up to twice, A then AAAA) and the server's domain is looked up by the system resolver as without the flag, so the connection still works, only slower to open while the DoH server is unreachable; a refused connection fails over at once. Successful answers are cached for their TTL.
+**Warm-up (`-link`).** The first DoH query also has to open the TCP, TLS and HTTP/2 connection, which a mobile network often can't do quickly, and the first connection to the server is the one that matters most. So as soon as Xray has started, vless-client looks the server's domain up once through Xray's own DNS (the queries a connection would make, so they share the query and its cached answer), for up to 4.5 s, in the background: start-up doesn't wait for it. A connection that comes meanwhile waits for the warm-up's answer (at most until the warm-up is over) instead of falling back early. When it's over, one line is logged, with the time in ms and, on failure, the reason; the resolved IPs are never logged:
+
+```
+Server address: DoH warm-up done in 312 ms
+Server address: DoH warm-up failed in 4500 ms, falling back to system DNS: vpn.example.com: no answer in 4500 ms
+```
+
+After that, the DoH connection is open and the answer cached for its TTL, and a connection waits at most 1.5 s for a lookup (the DoH query itself keeps its 4.5 s, so a slow answer, or a reconnect to the DoH server, still fills the cache for the next one). If the DoH server doesn't answer in time, the server's domain is looked up by the system resolver as without the flag, so the connection still works; following connections then don't wait for DoH at all until it answers again (one query at a time keeps asking in the background). A refused connection fails over at once.
+
+`-test-links` has no warm-up: each check is an instance of its own and its untimed warm-up request makes the first lookup, which waits up to 1.5 s (A, then AAAA if that fails) before the system resolver takes over, so the checks aren't any slower.
 
 It applies to `-link` (vless, trojan and hysteria2, the `-direct-address` route included) and `-test-links`. A loopback `-local-address` and connections chained through `-local-socks5` with `-socks5-chain` are left alone (the SOCKS5 proxy resolves the address), with a warning in the latter case; `-xray-json` ignores it with a warning. A bad URL or IP is a startup error.
 
@@ -624,7 +633,7 @@ line.
 | `-fakedns` | `false` | Hand out synthetic IPs instead of resolving for real; see [DNS](#dns) |
 | `-fragment` | | Split the TLS ClientHello of direct connections: `packets,length,delay` (e.g. `tlshello,100-200,10-20`); see [TLS fragmentation](#more-tlsrealitytcp-parameters) |
 | `-noise` | | Junk UDP packets before the first packet to the server (hysteria2, mKCP, XHTTP/3, WireGuard): a JSON array of Xray noise items, e.g. `[{"rand":"10-20","delay":"10-16"}]`; see [Noise](#more-tlsrealitytcp-parameters) |
-| `-server-resolve-doh` | | Resolve the `-link` server's domain through this DoH URL (`https://…/dns-query`), falling back to the system resolver; SNI/Host unchanged. See [Resolving the server address through DoH](#more-tlsrealitytcp-parameters) |
+| `-server-resolve-doh` | | Resolve the `-link` server's domain through this DoH URL (`https://…/dns-query`), falling back to the system resolver; warmed up at start in `-link` mode; SNI/Host unchanged. See [Resolving the server address through DoH](#more-tlsrealitytcp-parameters) |
 | `-server-resolve-ip` | | IP of the `-server-resolve-doh` server (optional) |
 | `-tcp-user-timeout` | `30` | Seconds without an ACK before a TCP connection to the server is dropped (`0` = off); see [Dead-connection timeout](#more-tlsrealitytcp-parameters) |
 | `-stats-socket` | | Abstract Unix socket name for stats/status/check (Android/Linux only) |

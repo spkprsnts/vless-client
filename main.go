@@ -1626,7 +1626,8 @@ func buildXrayConfig(cfgs []*ProxyConfig, localSocks5, localSocks5User, localSoc
 			"rules":          routingRules,
 		}
 	}
-	applyServerResolve(configJSON, resolve, resolveDomains(cfgs))
+	// -link mode warms the lookup up (newServerWarmup), which needs the longer timeout.
+	applyServerResolve(configJSON, resolve, resolveDomains(cfgs), serverResolveWarmupMs)
 
 	return json.MarshalIndent(configJSON, "", "  ")
 }
@@ -2053,6 +2054,8 @@ func main() {
 	}
 
 	var jsonConfig []byte
+	// resolveCfgs are the -link configs, for the -server-resolve-doh warm-up.
+	var resolveCfgs []*ProxyConfig
 	// dualOutbound is true whenever the generated config ends up with a "local"/"direct"
 	// balancer topology (any dual-route mode below), so the observatory-status goroutine and
 	// the stats socket's outbound list can be driven by the same decision instead of each
@@ -2261,6 +2264,7 @@ func main() {
 			log.Println(w)
 		}
 
+		resolveCfgs = cfgs
 		jsonConfig, err = buildXrayConfig(cfgs, parsedLocalSocks5, localSocks5User, localSocks5Pass, *listen, *httpSep, dnsList, queryStrategy, *debug, *hcInterval, *muxConcurrency, *proxyUser, *proxyPass, *routeDirect, *routeBlock, dpiSocksAddr, routeDPIList, *hcDestination, *fakeDNS, *socks5Chain, chainDualRoute, resolve)
 		if err != nil {
 			log.Fatal("Failed to build Xray configuration:", err)
@@ -2304,10 +2308,17 @@ func main() {
 	if err != nil {
 		log.Fatal("Failed to create Xray instance:", err)
 	}
+	// -server-resolve-doh: from here on the first connections to the server wait for the warm-up
+	// (at most serverResolveWarmupMs) instead of falling back to the system resolver early.
+	var warmup *serverResolveDNS
+	if resolve != nil {
+		warmup = newServerWarmup(server, resolveCfgs)
+	}
 
 	if err := server.Start(); err != nil {
 		log.Fatal("Failed to start Xray:", err)
 	}
+	warmup.start(log.Printf)
 
 	if *httpSep != "" {
 		log.Printf("Xray started -> SOCKS5 on %s, HTTP on %s", *listen, *httpSep)
