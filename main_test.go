@@ -1,11 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/xtls/xray-core/infra/conf/serial"
+
+	"vless-client/internal/xrayconf"
 )
 
 func TestValidateTestFlagsRounds(t *testing.T) {
@@ -66,66 +72,68 @@ func TestLoadRoutingFlag(t *testing.T) {
 		t.Error("missing file: no error")
 	}
 
-	// From YAML: "routing:" is read, and -route-* from the file conflicts the same way.
-	yml := filepath.Join(dir, "config.yaml")
-	os.WriteFile(yml, []byte("routing: "+good+"\nroute_direct: geosite:ru\n"), 0o644)
-	fc, err := loadFileConfig(yml, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var s [25]string
-	var n [6]int
-	var b [3]bool
-	var xrayJSON, noise, doh, ip, routingPath string
-	applyFileConfig(fc, map[string]bool{},
-		&s[0], &s[1], &s[2], &s[3], &s[4], &s[5], &s[6], &s[7], &s[8], &s[9], &s[10], &s[11], &s[12], &s[13], &s[14], &s[15], &s[16], &s[17], &s[18], &s[19], &s[20], &s[21], &s[22], &s[23], &s[24],
-		&n[0], &n[1], &n[2], &n[3], &n[4], &n[5], &b[0], &b[1], &b[2], &xrayJSON, &noise, &doh, &ip, &routingPath)
-	if routingPath != good {
-		t.Fatalf("routing from YAML = %q", routingPath)
-	}
-	routeDirect := s[18] // the 19th string flag: route-direct
-	if routeDirect != "geosite:ru" {
-		t.Fatalf("route_direct from YAML = %q", routeDirect)
-	}
-	if _, _, err := loadRoutingFlag(routingPath, false, routeDirect, "", ""); err == nil {
-		t.Error("YAML routing + route_direct: no error")
-	}
-}
-
-func TestServerResolveFileConfig(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.yaml")
-	yamlText := "server_resolve_doh: https://dns.example.com/dns-query\n" +
-		"server_resolve_ip: 1.1.1.1\n" +
-		`noise: '[{"rand":"10-20"}]'` + "\n"
-	if err := os.WriteFile(path, []byte(yamlText), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	fc, err := loadFileConfig(path, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fc.ResolveDoH != "https://dns.example.com/dns-query" || fc.ResolveIP != "1.1.1.1" || fc.Noise != `[{"rand":"10-20"}]` {
-		t.Fatalf("YAML keys not read: %+v", fc)
-	}
-	var s [25]string
-	var n [6]int
-	var b [3]bool
-	var xrayJSON, noise, doh, ip, routing string
-	ip = "9.9.9.9"
-	applyFileConfig(fc, map[string]bool{"server-resolve-ip": true},
-		&s[0], &s[1], &s[2], &s[3], &s[4], &s[5], &s[6], &s[7], &s[8], &s[9], &s[10], &s[11], &s[12], &s[13], &s[14], &s[15], &s[16], &s[17], &s[18], &s[19], &s[20], &s[21], &s[22], &s[23], &s[24],
-		&n[0], &n[1], &n[2], &n[3], &n[4], &n[5], &b[0], &b[1], &b[2], &xrayJSON, &noise, &doh, &ip, &routing)
-	if doh != fc.ResolveDoH || noise != fc.Noise {
-		t.Errorf("file values not applied: doh %q, noise %q", doh, noise)
-	}
-	if ip != "9.9.9.9" {
-		t.Errorf("-server-resolve-ip from the command line was overridden: %q", ip)
-	}
 }
 
 func TestXrayJSONIgnored(t *testing.T) {
 	// -xray-json ignores these with a warning (its config brings its own DNS and transport).
 	if got := xrayJSONIgnored([]namedFlag{{"-fragment", false}, {"-noise", true}, {"-server-resolve-doh", true}}); !reflect.DeepEqual(got, []string{"-noise", "-server-resolve-doh"}) {
 		t.Errorf("xray-json ignored = %v", got)
+	}
+}
+
+func TestWireGuardFromFlags(t *testing.T) {
+	const priv, pub, psk = "cHJpdmF0ZWtleXByaXZhdGVrZXlwcml2YXRla2V5MDA=", "cHVibGlja2V5cHVibGlja2V5cHVibGlja2V5cHViMDA=", "cHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrMDA="
+	const endpoint = "wg.example.com:51820"
+
+	// WireGuard mode needs all three of -wg-private-key, -wg-public-key and -wg-endpoint.
+	for _, f := range [][3]string{{"", pub, endpoint}, {priv, "", endpoint}, {priv, pub, ""}} {
+		if _, _, ok := wireGuardFromFlags(f[0], f[1], psk, f[2], "10.0.0.2/32", 1280, 25); ok {
+			t.Errorf("%q: WireGuard mode without a required flag", f)
+		}
+	}
+
+	iface, peer, ok := wireGuardFromFlags(priv, pub, psk, endpoint, "10.0.0.2/32, fd00::2/128", 1280, 25)
+	if !ok {
+		t.Fatal("all -wg-* flags set: not WireGuard mode")
+	}
+	b, err := xrayconf.BuildWireGuardXrayConfig(iface, peer, "127.0.0.1:1080", "", []string{"8.8.8.8"}, "", false, "", "", xrayconf.RouteSpec{}, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := serial.LoadJSONConfig(bytes.NewReader(b)); err != nil {
+		t.Fatalf("Xray rejects the config: %v", err)
+	}
+	var cfg struct {
+		Outbounds []struct {
+			Tag      string
+			Protocol string
+			Settings map[string]any
+		}
+	}
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"secretKey": priv,
+		"address":   []any{"10.0.0.2/32", "fd00::2/128"},
+		"mtu":       1280.0,
+		"peers": []any{map[string]any{
+			"publicKey":    pub,
+			"preSharedKey": psk,
+			"endpoint":     endpoint,
+			"keepAlive":    25.0,
+		}},
+	}
+	if len(cfg.Outbounds) == 0 || cfg.Outbounds[0].Tag != "proxy" || cfg.Outbounds[0].Protocol != "wireguard" {
+		t.Fatalf("first outbound: %+v", cfg.Outbounds)
+	}
+	if got := cfg.Outbounds[0].Settings; !reflect.DeepEqual(got, want) {
+		t.Errorf("wireguard settings:\n got %v\nwant %v", got, want)
+	}
+
+	// Optional flags left out: no preSharedKey, keepAlive, mtu or address.
+	iface, peer, _ = wireGuardFromFlags(priv, pub, "", endpoint, "", 0, 0)
+	if iface.Address != nil || iface.MTU != 0 || peer.PresharedKey != "" || peer.KeepAlive != 0 {
+		t.Errorf("optional flags: %+v %+v", iface, peer)
 	}
 }

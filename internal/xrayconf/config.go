@@ -1,11 +1,9 @@
 package xrayconf
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 
@@ -54,81 +52,6 @@ type WireGuardPeerConfig struct {
 	PresharedKey string
 	Endpoint     string
 	KeepAlive    int
-}
-
-// Simple INI parser for WireGuard config
-func ParseWireGuardConfig(path string) (*WireGuardInterfaceConfig, *WireGuardPeerConfig, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer file.Close()
-
-	scanner := bufio.NewScanner(file)
-	iface := &WireGuardInterfaceConfig{}
-	peer := &WireGuardPeerConfig{}
-	inInterfaceSection := false
-	inPeerSection := false
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-
-		if strings.EqualFold(line, "[Interface]") {
-			inInterfaceSection = true
-			inPeerSection = false
-			continue
-		}
-
-		if strings.EqualFold(line, "[Peer]") {
-			inPeerSection = true
-			inInterfaceSection = false
-			continue
-		}
-
-		parts := strings.SplitN(line, "=", 2)
-		if len(parts) != 2 {
-			continue
-		}
-		key := strings.TrimSpace(parts[0])
-		value := strings.TrimSpace(parts[1])
-
-		if inInterfaceSection {
-			switch strings.ToLower(key) {
-			case "privatekey":
-				iface.PrivateKey = value
-			case "address":
-				for addr := range strings.SplitSeq(value, ",") {
-					iface.Address = append(iface.Address, strings.TrimSpace(addr))
-				}
-			case "mtu":
-				iface.MTU, _ = strconv.Atoi(value)
-			}
-		} else if inPeerSection {
-			switch strings.ToLower(key) {
-			case "publickey":
-				peer.PublicKey = value
-			case "presharedkey":
-				peer.PresharedKey = value
-			case "endpoint":
-				peer.Endpoint = value
-			case "persistentkeepalive":
-				peer.KeepAlive, _ = strconv.Atoi(value)
-			}
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return nil, nil, err
-	}
-
-	if iface.PrivateKey == "" || peer.PublicKey == "" || peer.Endpoint == "" {
-		return nil, nil, fmt.Errorf("invalid wireguard config: missing PrivateKey, PublicKey, or Endpoint")
-	}
-
-	return iface, peer, nil
 }
 
 // buildInbounds - вспомогательная функция для генерации входящих соединений SOCKS/HTTP с поддержкой авторизации

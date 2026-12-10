@@ -11,14 +11,13 @@ Created as a companion tool for [WireTurn](https://github.com/spkprsnts/WireTurn
 - **Hysteria2** proxy from a `hysteria2://` (or `hy2://`) link — QUIC-based, tuned for lossy/high-latency networks; supports Salamander obfuscation and Brutal congestion/bandwidth tuning
 - **Mux multiplexing** to reduce DPI visibility of XHTTP connections (VLESS/Trojan only)
 - **XHTTP anti-DPI obfuscation** — padding randomization, HTTP method override and session placement, configured via the link
-- **WireGuard** tunnel — from a standard `.conf` file or individual CLI flags
+- **WireGuard** tunnel — from individual CLI flags
 - **Standalone SOCKS5** upstream proxy mode
 - **Ready-made Xray config** (`-xray-json`) — run a client config from a Remnawave/Marzban JSON subscription nearly as is, with its own routing, balancers and DNS
 - **Dual-route** mode with automatic failover and load balancing
 - **VLESS/Trojan over SOCKS5** — chain the proxy link's own connection through a local SOCKS5 upstream (`-socks5-chain`)
 - **Geosite/geoip routing** — bypass or block traffic by domain/IP category before it reaches the tunnel
 - **ECH (Encrypted Client Hello)** for VLESS/Trojan/Hysteria2 over TLS — hides the real SNI from DPI, with automatic DNS-based config fetch
-- Optional **YAML config file** (`-config`, default `config.yaml`) — CLI flags always override its values
 - SOCKS5 proxy (always on)
 - Optional HTTP proxy on a separate port
 - Optional username/password auth on exposed SOCKS5 and HTTP proxies
@@ -38,7 +37,7 @@ cd vless-client
 go build -o vless-client .
 ```
 
-The code: `main.go` (flags, YAML config, startup) and packages under `internal/`: `xrayconf` builds the
+The code: `main.go` (flags, startup) and packages under `internal/`: `xrayconf` builds the
 Xray configs (links, WireGuard, SOCKS5, routing, `-xray-json`, DPI route, `-server-resolve-doh`),
 `geofilter` drops missing geo categories, `linktest` is `-test-links`/`-test-configs`, `stats` is the
 stats socket, `testutil` holds shared test helpers. `go test ./...` runs every package's tests.
@@ -103,13 +102,13 @@ A few more link params for VLESS/Trojan, matching the short names Xray's own cod
 
 **Unencrypted links:** Xray refuses to start a VLESS/Trojan outbound with `security=none` when the server address is a public IP or domain. Only private IPs/domains are exempt, as is VLESS with post-quantum `encryption=` (anything other than `none`). Use `security=tls` or `security=reality` for servers on the public Internet.
 
-**TLS fragmentation:** `-fragment packets,length,delay` (or `fragment:` in YAML) splits the TLS ClientHello of every connection that goes straight to the server, so DPI can't read the SNI in one piece. It adds Xray's `fragment` finalmask TCP mask. Only `security=tls`/`reality` connections are affected; mKCP, Hysteria2 and WireGuard are UDP and are left alone. The same goes for hops to a loopback `-local-address` and connections chained through `-local-socks5`. A link that brings its own TCP masks via `fm=` keeps them. `length` and `delay` are ranges, `delay` in milliseconds:
+**TLS fragmentation:** `-fragment packets,length,delay` splits the TLS ClientHello of every connection that goes straight to the server, so DPI can't read the SNI in one piece. It adds Xray's `fragment` finalmask TCP mask. Only `security=tls`/`reality` connections are affected; mKCP, Hysteria2 and WireGuard are UDP and are left alone. The same goes for hops to a loopback `-local-address` and connections chained through `-local-socks5`. A link that brings its own TCP masks via `fm=` keeps them. `length` and `delay` are ranges, `delay` in milliseconds:
 
 ```bash
 ./vless-client -link "vless://UUID@host:443?security=tls&sni=host.example.com" -listen 127.0.0.1:1080 -fragment "tlshello,100-200,10-20"
 ```
 
-**Resolving the server address through DoH:** `-server-resolve-doh <url>` (or `server_resolve_doh:` in YAML) looks the proxy server's domain up through that DNS-over-HTTPS server instead of the system resolver, which the ISP may tamper with or block. `-server-resolve-ip <ip>` (`server_resolve_ip:`, optional) is the IP of that DoH server, so its own name isn't looked up through the system resolver either; it isn't needed when the URL has an IP in it. Only the server's address is resolved this way, everything else keeps using `-dns`; a server given by IP needs nothing.
+**Resolving the server address through DoH:** `-server-resolve-doh <url>` looks the proxy server's domain up through that DNS-over-HTTPS server instead of the system resolver, which the ISP may tamper with or block. `-server-resolve-ip <ip>` (optional) is the IP of that DoH server, so its own name isn't looked up through the system resolver either; it isn't needed when the URL has an IP in it. Only the server's address is resolved this way, everything else keeps using `-dns`; a server given by IP needs nothing.
 
 ```bash
 ./vless-client -link "vless://UUID@vpn.example.com:443?security=reality&sni=www.microsoft.com&pbk=...&type=tcp&encryption=none" -listen 127.0.0.1:1080 \
@@ -131,16 +130,16 @@ After that, the DoH connection is open and the answer cached for its TTL, and a 
 
 It applies to `-link` (vless, trojan and hysteria2, the `-direct-address` route included) and `-test-links`. A loopback `-local-address` and connections chained through `-local-socks5` with `-socks5-chain` are left alone (the SOCKS5 proxy resolves the address), with a warning in the latter case; `-xray-json` ignores it with a warning. A bad URL or IP is a startup error.
 
-**Noise:** `-noise <json>` (or `noise:` in YAML) sends junk UDP packets before the first packet to the server, against DPI of UDP protocols. The value is a JSON array of Xray noise items, exactly the `noise` field of Xray's finalmask `noise` UDP mask: `rand` (random packet of that many bytes, a range), `randRange` (byte value range, default `0-255`), `type` + `packet` (`array`, `str`, `hex` or `base64` data), `delay` (ms after that packet, a range). `{"type":"rand","packet":"10-20"}`, the old Freedom `noises` spelling, is accepted too and turned into `{"rand":"10-20"}`. The value is checked at startup the way Xray builds it.
+**Noise:** `-noise <json>` sends junk UDP packets before the first packet to the server, against DPI of UDP protocols. The value is a JSON array of Xray noise items, exactly the `noise` field of Xray's finalmask `noise` UDP mask: `rand` (random packet of that many bytes, a range), `randRange` (byte value range, default `0-255`), `type` + `packet` (`array`, `str`, `hex` or `base64` data), `delay` (ms after that packet, a range). `{"type":"rand","packet":"10-20"}`, the old Freedom `noises` spelling, is accepted too and turned into `{"rand":"10-20"}`. The value is checked at startup the way Xray builds it.
 
 ```bash
 ./vless-client -link "hysteria2://auth@host:443?sni=host.example.com" -listen 127.0.0.1:1080 -noise '[{"rand":"10-20","delay":"10-16"}]'
-./vless-client -wg wg0.conf -listen 127.0.0.1:1080 -noise '[{"type":"str","packet":"hello","delay":"5"},{"type":"hex","packet":"deadbeef"}]'
+./vless-client -wg-private-key <base64-private-key> -wg-public-key <base64-public-key> -wg-endpoint vpn.example.com:51820 -wg-address 10.0.0.2/32 -listen 127.0.0.1:1080 -noise '[{"type":"str","packet":"hello","delay":"5"},{"type":"hex","packet":"deadbeef"}]'
 ```
 
-It adds a `{"type":"noise","settings":{"noise":[...]}}` mask to `finalmask.udp` of the connections that run over UDP: Hysteria2, mKCP, XHTTP over HTTP/3 (`security=tls&alpn=h3`) and WireGuard (`-wg`/`-wg-*`). TCP transports (plain TCP, WS, gRPC, HTTPUpgrade, XHTTP over HTTP/1.1 or 2) are left alone with a warning. The mask goes after the other UDP masks of the link (`salamander`, `mkcp-legacy`, `header-custom`) and before `udphop`, so its packets go onto the wire as they are, ahead of the first real packet to each destination, while the real packets are still obfuscated as before. A link that brings its own `noise` mask via `fm=` keeps it. It applies to `-link`, `-wg` and `-test-links`, not to a loopback `-local-address` or `-socks5-chain` connections, and `-xray-json` ignores it with a warning.
+It adds a `{"type":"noise","settings":{"noise":[...]}}` mask to `finalmask.udp` of the connections that run over UDP: Hysteria2, mKCP, XHTTP over HTTP/3 (`security=tls&alpn=h3`) and WireGuard (`-wg-*`). TCP transports (plain TCP, WS, gRPC, HTTPUpgrade, XHTTP over HTTP/1.1 or 2) are left alone with a warning. The mask goes after the other UDP masks of the link (`salamander`, `mkcp-legacy`, `header-custom`) and before `udphop`, so its packets go onto the wire as they are, ahead of the first real packet to each destination, while the real packets are still obfuscated as before. A link that brings its own `noise` mask via `fm=` keeps it. It applies to `-link`, `-wg` and `-test-links`, not to a loopback `-local-address` or `-socks5-chain` connections, and `-xray-json` ignores it with a warning.
 
-**Dead-connection timeout:** `-tcp-user-timeout SECONDS` (default `30`, `0` = off; `tcp_user_timeout:` in YAML) sets `TCP_USER_TIMEOUT` on the TCP connections this client opens to the server (Xray's `sockopt.tcpUserTimeout`, plus TCP keepalive at 15s idle / 15s interval so an idle connection is checked too). When the network changes under a connection (Wi-Fi to mobile, a Wi-Fi without Internet) the old socket can silently keep sending into the void for ~15 minutes, and with `-mux` everything shares that one socket. With this option the connection is dropped after the timeout without an ACK and Xray redials. It applies to vless/trojan links (the `-direct-address` route and the `-socks5-chain` outbound too, which keeps its `dialerProxy`). Hysteria2 and mKCP are UDP, and loopback `-local-address` hops, `-route-direct` traffic and `-test-links` are left alone. Linux/Android only.
+**Dead-connection timeout:** `-tcp-user-timeout SECONDS` (default `30`, `0` = off) sets `TCP_USER_TIMEOUT` on the TCP connections this client opens to the server (Xray's `sockopt.tcpUserTimeout`, plus TCP keepalive at 15s idle / 15s interval so an idle connection is checked too). When the network changes under a connection (Wi-Fi to mobile, a Wi-Fi without Internet) the old socket can silently keep sending into the void for ~15 minutes, and with `-mux` everything shares that one socket. With this option the connection is dropped after the timeout without an ACK and Xray redials. It applies to vless/trojan links (the `-direct-address` route and the `-socks5-chain` outbound too, which keeps its `dialerProxy`). Hysteria2 and mKCP are UDP, and loopback `-local-address` hops, `-route-direct` traffic and `-test-links` are left alone. Linux/Android only.
 
 ### mKCP
 
@@ -263,22 +262,19 @@ Use an existing SOCKS5 proxy as the upstream without any tunnel:
   -listen       127.0.0.1:1080
 ```
 
-### WireGuard — from a config file
-
-```bash
-./vless-client -wg /etc/wireguard/wg0.conf -listen 127.0.0.1:1080
-```
-
-### WireGuard — from flags
+### WireGuard
 
 ```bash
 ./vless-client \
-  -wg-private-key <base64-private-key> \
-  -wg-public-key  <base64-public-key> \
-  -wg-endpoint    vpn.example.com:51820 \
-  -wg-address     10.0.0.2/32 \
-  -listen         127.0.0.1:1080
+  -wg-private-key    <base64-private-key> \
+  -wg-public-key     <base64-public-key> \
+  -wg-preshared-key  <base64-preshared-key> \
+  -wg-endpoint       vpn.example.com:51820 \
+  -wg-address        10.0.0.2/32 \
+  -listen            127.0.0.1:1080
 ```
+
+`-wg-preshared-key` is optional; `-wg-mtu` and `-wg-keepalive` too.
 
 ### Authentication
 
@@ -302,21 +298,9 @@ Connect through an upstream SOCKS5 that requires auth:
   -listen       127.0.0.1:1080
 ```
 
-## YAML config file
-
-Instead of (or alongside) flags, settings can come from a YAML file — see [config.example.yaml](config.example.yaml) for every available key. `config.yaml` in the working directory is loaded automatically if present; any flag passed explicitly on the command line overrides the corresponding value from the file.
-
-```bash
-cp config.example.yaml config.yaml
-# edit config.yaml, then:
-./vless-client
-# or point to a different file:
-./vless-client -config /path/to/other.yaml
-```
-
 ## Geosite/geoip routing
 
-`-route-direct` and `-route-block` (or `route_direct`/`route_block` in the YAML config) let you bypass or
+`-route-direct` and `-route-block` let you bypass or
 drop traffic before it reaches the tunnel, using the same rule syntax as Xray's `routing.rules`. This works
 in every mode (VLESS/Trojan/Hysteria2, WireGuard, and standalone SOCKS5). For ordered rules with ports,
 networks, protocols or "direct by default", use a [`-routing` file](#ordered-routing-rules--routing)
@@ -408,9 +392,9 @@ must be a site outside such whitelists, so don't use `connectivitycheck.gstatic.
 
 ## Ordered routing rules (`-routing`)
 
-`-routing <file.json>` (`routing:` in YAML) reads a list of routing rules, like the rule list of v2rayNG or
+`-routing <file.json>` reads a list of routing rules, like the rule list of v2rayNG or
 NekoBox. It replaces `-route-direct`, `-route-block` and `-route-dpi`: giving it together with any of them
-(on the command line or in YAML) is a startup error. Those flags keep working as before without it. The
+is a startup error. Those flags keep working as before without it. The
 file is read once at startup; a file that can't be read, isn't valid JSON or has an invalid rule is a
 startup error naming the rule (counted from 1, with its `name` if it has one) and what's wrong:
 
@@ -522,7 +506,7 @@ speaks first (SMTP, SSH banners, ...) give the sniffer nothing to look at and ma
 
 ## DNS
 
-`-dns` (or `dns` in the YAML config) is a comma-separated list of servers used for the client's own domain
+`-dns` is a comma-separated list of servers used for the client's own domain
 resolution (e.g. matching `geoip:`/CIDR routing rules, or dialing `-direct-address`/`-local-address` when
 they're hostnames). Each entry can be a plain IP (classic UDP DNS) or a scheme:
 
@@ -611,7 +595,7 @@ and proxy flag is ignored, and Mux is always off so it doesn't skew the first co
 
 ## Ready-made Xray config
 
-`-xray-json <file>` (or `xray_json` in the YAML config) runs a ready-made Xray client config: one JSON
+`-xray-json <file>` runs a ready-made Xray client config: one JSON
 object, the same as an element of the array in a Remnawave/Marzban JSON subscription for Happ or v2rayNG.
 A UTF-8 BOM and comments are allowed; an array or anything else that isn't an object is an error.
 
@@ -679,7 +663,7 @@ of outbounds, the default outbound's tag and whether there are balancers.
 | Work as usual | `-listen`, `-http`, `-proxy-user`/`-proxy-pass`, `-stats-socket`, `-assets-path`, `-debug`, `-dpi-socks`/`-route-dpi`/`-dpi-check`/`-dpi-check-interval`, `-fakedns`, `-tcp-user-timeout` |
 | Used only if the config doesn't set it | `-dns` (only without a `dns` section), `-dns-query-strategy` (only without `dns.queryStrategy`); `-fakedns` puts `fakedns` first in the config's `dns.servers` |
 | Ignored with a warning | `-route-direct`, `-route-block`, `-routing`, `-fragment`, `-noise`, `-server-resolve-doh`, `-mux`, `-hc-interval`, `-hc-destination` |
-| Fatal error | `-link`, `-wg`/`-wg-*`, `-local-socks5`, `-local-address`, `-direct-address`, `-socks5-chain` |
+| Fatal error | `-link`, `-wg-*`, `-local-socks5`, `-local-address`, `-direct-address`, `-socks5-chain` |
 
 `-tcp-user-timeout` is applied to `vless`, `vmess`, `trojan` and `shadowsocks` outbounds (except over mKCP)
 that don't set `sockopt.tcpUserTimeout` themselves; `freedom`, `blackhole`, `dns`, `hysteria` and
@@ -735,12 +719,10 @@ line.
 | `-listen` | *(required)* | SOCKS5 proxy listen address `ip:port` (not needed with `-test-links`/`-test-configs`) |
 | `-link` | | Proxy link: `vless://`, `trojan://`, or `hysteria2://` (`hy2://`) |
 | `-xray-json` | | Ready-made Xray client config to run (one JSON object); see [Ready-made Xray config](#ready-made-xray-config) |
-| `-config` | `config.yaml` | Path to YAML config file (loaded if present; CLI flags override its values) |
 | `-local-address` | | Override link destination `host:port` (local/CDN route) |
 | `-direct-address` | | Direct server `host:port`; enables load balancing between local and direct routes |
 | `-local-socks5` | | Local SOCKS5 proxy `[user:pass@]host:port`. Used as standalone upstream, as the local route when `-link` and `-direct-address` are also set, or as the transport hop when `-socks5-chain` is set |
 | `-socks5-chain` | `false` | With `-link` and `-local-socks5`: dial the proxy link's own connection through `-local-socks5` instead of treating it as an alternate route. Add `-direct-address` for a dual-route version (same server, direct preferred, chained fallback). Not supported for hysteria2 |
-| `-wg` | | Path to WireGuard `.conf` file |
 | `-wg-private-key` | | WireGuard private key |
 | `-wg-public-key` | | WireGuard peer public key |
 | `-wg-preshared-key` | | WireGuard preshared key (optional) |
@@ -774,8 +756,6 @@ line.
 | `-test-links` | | Check the real delay of each link in this file (`-` = stdin) and exit; see [Link latency test](#link-latency-test) |
 | `-test-configs` | | Check the real delay of each Xray config in this JSON array file (`-` = stdin) and exit; see [Latency test for Xray configs](#latency-test-for-xray-configs) |
 | `-debug` | `false` | Enable xray-core debug logging |
-
-> **WireGuard config priority:** individual `-wg-*` flags override values from `-wg` config file.
 
 ## Stats socket
 

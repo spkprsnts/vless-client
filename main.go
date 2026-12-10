@@ -16,8 +16,6 @@ import (
 	"context"
 	"time"
 
-	"gopkg.in/yaml.v3"
-
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/extension"
@@ -29,131 +27,6 @@ import (
 	"vless-client/internal/stats"
 	"vless-client/internal/xrayconf"
 )
-
-// FileConfig mirrors the CLI flags for use in an optional YAML config file.
-// Any flag explicitly passed on the command line overrides the corresponding value here.
-type FileConfig struct {
-	Link           string `yaml:"link"`
-	WG             string `yaml:"wg"`
-	WGPrivateKey   string `yaml:"wg_private_key"`
-	WGPublicKey    string `yaml:"wg_public_key"`
-	WGPresharedKey string `yaml:"wg_preshared_key"`
-	WGEndpoint     string `yaml:"wg_endpoint"`
-	WGAddress      string `yaml:"wg_address"`
-	WGMTU          *int   `yaml:"wg_mtu"`
-	WGKeepAlive    *int   `yaml:"wg_keepalive"`
-	Listen         string `yaml:"listen"`
-	HTTP           string `yaml:"http"`
-	DNS            string `yaml:"dns"`
-	DNSQuery       string `yaml:"dns_query_strategy"`
-	LocalAddress   string `yaml:"local_address"`
-	DirectAddress  string `yaml:"direct_address"`
-	LocalSocks5    string `yaml:"local_socks5"`
-	Socks5Chain    *bool  `yaml:"socks5_chain"`
-	HCInterval     *int   `yaml:"hc_interval"`
-	HCDestination  string `yaml:"hc_destination"`
-	Mux            *int   `yaml:"mux"`
-	Debug          *bool  `yaml:"debug"`
-	StatsSocket    string `yaml:"stats_socket"`
-	ProxyUser      string `yaml:"proxy_user"`
-	ProxyPass      string `yaml:"proxy_pass"`
-	AssetsPath     string `yaml:"assets_path"`
-	RouteDirect    string `yaml:"route_direct"`
-	RouteBlock     string `yaml:"route_block"`
-	DPISocks       string `yaml:"dpi_socks"`
-	RouteDPI       string `yaml:"route_dpi"`
-	Routing        string `yaml:"routing"`
-	DPICheck       string `yaml:"dpi_check"`
-	DPIInterval    *int   `yaml:"dpi_check_interval"`
-	FakeDNS        *bool  `yaml:"fakedns"`
-	Fragment       string `yaml:"fragment"`
-	Noise          string `yaml:"noise"`
-	ResolveDoH     string `yaml:"server_resolve_doh"`
-	ResolveIP      string `yaml:"server_resolve_ip"`
-	TCPUserTimeout *int   `yaml:"tcp_user_timeout"`
-	XrayJSON       string `yaml:"xray_json"`
-	// XrayJSONAlt accepts the flag's own spelling as the key too.
-	XrayJSONAlt string `yaml:"xray-json"`
-}
-
-// loadFileConfig reads and parses the YAML config at path. If the file is missing and
-// explicit is false (i.e. the caller didn't ask for it via -config), that's not an error —
-// it just means no config file is in use.
-func loadFileConfig(path string, explicit bool) (*FileConfig, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) && !explicit {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var cfg FileConfig
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("parsing %s: %w", path, err)
-	}
-	return &cfg, nil
-}
-
-// applyFileConfig fills flag values from the file config, skipping any flag the user
-// explicitly set on the command line (those always win).
-func applyFileConfig(fc *FileConfig, setFlags map[string]bool, link, wgConfigPath, wgPrivateKey, wgPublicKey, wgPresharedKey, wgEndpoint, wgAddress, listen, httpSep, dnsServers, dnsQueryStrategy, localAddress, directAddress, localSocks5, statsSocket, proxyUser, proxyPass, assetsPath, routeDirect, routeBlock, hcDestination, fragment, dpiSocks, routeDPI, dpiCheck *string, wgMTU, wgKeepAlive, hcInterval, muxConcurrency, dpiCheckInterval, tcpUserTimeout *int, debug, fakeDNS, socks5Chain *bool, xrayJSON, noise, serverResolveDoH, serverResolveIP, routing *string) {
-	str := func(name string, dst *string, src string) {
-		if !setFlags[name] && src != "" {
-			*dst = src
-		}
-	}
-	intp := func(name string, dst *int, src *int) {
-		if !setFlags[name] && src != nil {
-			*dst = *src
-		}
-	}
-	boolp := func(name string, dst *bool, src *bool) {
-		if !setFlags[name] && src != nil {
-			*dst = *src
-		}
-	}
-
-	str("link", link, fc.Link)
-	str("wg", wgConfigPath, fc.WG)
-	str("wg-private-key", wgPrivateKey, fc.WGPrivateKey)
-	str("wg-public-key", wgPublicKey, fc.WGPublicKey)
-	str("wg-preshared-key", wgPresharedKey, fc.WGPresharedKey)
-	str("wg-endpoint", wgEndpoint, fc.WGEndpoint)
-	str("wg-address", wgAddress, fc.WGAddress)
-	intp("wg-mtu", wgMTU, fc.WGMTU)
-	intp("wg-keepalive", wgKeepAlive, fc.WGKeepAlive)
-	str("listen", listen, fc.Listen)
-	str("http", httpSep, fc.HTTP)
-	str("dns", dnsServers, fc.DNS)
-	str("dns-query-strategy", dnsQueryStrategy, fc.DNSQuery)
-	str("local-address", localAddress, fc.LocalAddress)
-	str("direct-address", directAddress, fc.DirectAddress)
-	str("local-socks5", localSocks5, fc.LocalSocks5)
-	intp("hc-interval", hcInterval, fc.HCInterval)
-	str("hc-destination", hcDestination, fc.HCDestination)
-	intp("mux", muxConcurrency, fc.Mux)
-	boolp("debug", debug, fc.Debug)
-	str("stats-socket", statsSocket, fc.StatsSocket)
-	str("proxy-user", proxyUser, fc.ProxyUser)
-	str("proxy-pass", proxyPass, fc.ProxyPass)
-	str("assets-path", assetsPath, fc.AssetsPath)
-	str("route-direct", routeDirect, fc.RouteDirect)
-	str("route-block", routeBlock, fc.RouteBlock)
-	str("dpi-socks", dpiSocks, fc.DPISocks)
-	str("route-dpi", routeDPI, fc.RouteDPI)
-	str("routing", routing, fc.Routing)
-	str("dpi-check", dpiCheck, fc.DPICheck)
-	intp("dpi-check-interval", dpiCheckInterval, fc.DPIInterval)
-	boolp("fakedns", fakeDNS, fc.FakeDNS)
-	str("fragment", fragment, fc.Fragment)
-	intp("tcp-user-timeout", tcpUserTimeout, fc.TCPUserTimeout)
-	boolp("socks5-chain", socks5Chain, fc.Socks5Chain)
-	str("xray-json", xrayJSON, fc.XrayJSON)
-	str("xray-json", xrayJSON, fc.XrayJSONAlt)
-	str("noise", noise, fc.Noise)
-	str("server-resolve-doh", serverResolveDoH, fc.ResolveDoH)
-	str("server-resolve-ip", serverResolveIP, fc.ResolveIP)
-}
 
 // namedFlag is a flag's name and whether it was given.
 type namedFlag struct {
@@ -232,9 +105,25 @@ func parseHostPort(flagName, addr string) (string, int) {
 	return host, port
 }
 
+// wireGuardFromFlags builds the WireGuard interface and peer from the -wg-* flags. ok (WireGuard
+// mode) needs -wg-private-key, -wg-public-key and -wg-endpoint; address is comma-separated.
+func wireGuardFromFlags(privateKey, publicKey, presharedKey, endpoint, address string, mtu, keepAlive int) (*xrayconf.WireGuardInterfaceConfig, *xrayconf.WireGuardPeerConfig, bool) {
+	if privateKey == "" || publicKey == "" || endpoint == "" {
+		return nil, nil, false
+	}
+	var addrs []string
+	if address != "" {
+		for addr := range strings.SplitSeq(address, ",") {
+			addrs = append(addrs, strings.TrimSpace(addr))
+		}
+	}
+	iface := &xrayconf.WireGuardInterfaceConfig{PrivateKey: privateKey, Address: addrs, MTU: mtu}
+	peer := &xrayconf.WireGuardPeerConfig{PublicKey: publicKey, PresharedKey: presharedKey, Endpoint: endpoint, KeepAlive: keepAlive}
+	return iface, peer, true
+}
+
 func main() {
 	link := flag.String("link", "", "Proxy link: vless://, trojan://, or hysteria2:// (hy2://)")
-	wgConfigPath := flag.String("wg", "", "Path to WireGuard .conf file (overridden by wg-* flags)")
 	wgPrivateKey := flag.String("wg-private-key", "", "WireGuard private key")
 	wgPublicKey := flag.String("wg-public-key", "", "WireGuard peer public key")
 	wgPresharedKey := flag.String("wg-preshared-key", "", "WireGuard preshared key (optional)")
@@ -278,25 +167,10 @@ func main() {
 	testTimeout := flag.Int("test-timeout", 5, "Timeout of each request of a -test-links/-test-configs check in seconds")
 	testRounds := flag.Int("test-rounds", 2, "Timed requests per -test-links/-test-configs check after an untimed warm-up one (1-5); the lowest time is reported")
 	testConcurrency := flag.Int("test-concurrency", 8, "Number of -test-links/-test-configs checks run at once")
-	configPath := flag.String("config", "config.yaml", "Path to YAML config file (loaded if present; explicit CLI flags override its values)")
 	flag.Parse()
 
 	setFlags := map[string]bool{}
 	flag.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
-
-	fileCfg, err := loadFileConfig(*configPath, setFlags["config"])
-	if err != nil {
-		log.Fatalf("Failed to load config file %s: %v", *configPath, err)
-	}
-	if fileCfg != nil {
-		applyFileConfig(fileCfg, setFlags,
-			link, wgConfigPath, wgPrivateKey, wgPublicKey, wgPresharedKey, wgEndpoint, wgAddress,
-			listen, httpSep, dnsServers, dnsQueryStrategy, localAddress, directAddress, localSocks5, statsSocket, proxyUser, proxyPass,
-			assetsPath, routeDirect, routeBlock, hcDestination, fragment, dpiSocks, routeDPI, dpiCheck,
-			wgMTU, wgKeepAlive, hcInterval, muxConcurrency, dpiCheckInterval, tcpUserTimeout, debug, fakeDNS, socks5Chain, xrayJSON,
-			noise, serverResolveDoH, serverResolveIP, routingPath)
-		log.Printf("Loaded config file %s", *configPath)
-	}
 
 	if *testLinks != "" && *testConfigs != "" {
 		log.Fatal("-test-links and -test-configs cannot be used together")
@@ -327,9 +201,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	wgMode := *wgConfigPath != "" || (*wgPrivateKey != "" && *wgPublicKey != "" && *wgEndpoint != "")
+	wgIface, wgPeer, wgMode := wireGuardFromFlags(*wgPrivateKey, *wgPublicKey, *wgPresharedKey, *wgEndpoint, *wgAddress, *wgMTU, *wgKeepAlive)
 	if noiseMask != nil && *link == "" && !wgMode && !testMode && *xrayJSON == "" {
-		log.Println("warning: -noise only applies to -link and -wg and will be ignored")
+		log.Println("warning: -noise only applies to -link and -wg-* and will be ignored")
 	}
 	resolve, err := xrayconf.ParseServerResolve(*serverResolveDoH, *serverResolveIP)
 	if err != nil {
@@ -383,7 +257,6 @@ func main() {
 			set  bool
 		}{
 			{"-link", *link != ""},
-			{"-wg", *wgConfigPath != ""},
 			{"-wg-private-key", *wgPrivateKey != ""},
 			{"-wg-public-key", *wgPublicKey != ""},
 			{"-wg-preshared-key", *wgPresharedKey != ""},
@@ -478,9 +351,7 @@ func main() {
 	// proxyTags are the outbounds whose traffic the stats socket counts.
 	proxyTags := []string{"proxy"}
 
-	// Determine mode based on flags (flags > file > link)
-	useWgFlags := *wgPrivateKey != "" && *wgPublicKey != "" && *wgEndpoint != ""
-
+	// Determine mode based on flags (-xray-json > -wg-* > -link)
 	if *xrayJSON != "" {
 		// Mode 0: a ready-made Xray config (conflicting flags were rejected above)
 		raw, err := os.ReadFile(*xrayJSON)
@@ -506,8 +377,7 @@ func main() {
 		for _, w := range res.Warnings {
 			log.Printf("xray-json: warning: %s", w)
 		}
-		dnsExplicit := setFlags["dns"] || (fileCfg != nil && fileCfg.DNS != "")
-		if res.DNSFromConfig && dnsExplicit {
+		if res.DNSFromConfig && setFlags["dns"] {
 			log.Println("xray-json: the config has its own \"dns\" section, -dns is ignored")
 		}
 		if res.QueryStrategyFromConfig && queryStrategy != "" {
@@ -521,45 +391,15 @@ func main() {
 		log.Printf("Using Xray config from %s: %d outbounds, default %q, balancers: %s", *xrayJSON, res.Outbounds, res.DefaultTag, balancers)
 		jsonConfig = res.Config
 		proxyTags = res.ProxyTags
-	} else if useWgFlags {
-		// Mode 1: WireGuard from flags (highest priority)
+	} else if wgMode {
+		// Mode 1: WireGuard from the -wg-* flags
 		log.Println("Using WireGuard config from flags")
-
-		var addrs []string
-		if *wgAddress != "" {
-			for addr := range strings.SplitSeq(*wgAddress, ",") {
-				addrs = append(addrs, strings.TrimSpace(addr))
-			}
-		}
-
-		iface := &xrayconf.WireGuardInterfaceConfig{
-			PrivateKey: *wgPrivateKey,
-			Address:    addrs,
-			MTU:        *wgMTU,
-		}
-		peer := &xrayconf.WireGuardPeerConfig{
-			PublicKey:    *wgPublicKey,
-			PresharedKey: *wgPresharedKey,
-			Endpoint:     *wgEndpoint,
-			KeepAlive:    *wgKeepAlive,
-		}
-		jsonConfig, err = xrayconf.BuildWireGuardXrayConfig(iface, peer, *listen, *httpSep, dnsList, queryStrategy, *debug, *proxyUser, *proxyPass, route, *fakeDNS, noiseMask)
+		jsonConfig, err = xrayconf.BuildWireGuardXrayConfig(wgIface, wgPeer, *listen, *httpSep, dnsList, queryStrategy, *debug, *proxyUser, *proxyPass, route, *fakeDNS, noiseMask)
 		if err != nil {
 			log.Fatal("Failed to build WireGuard Xray configuration from flags:", err)
 		}
-	} else if *wgConfigPath != "" {
-		// Mode 2: WireGuard from config file
-		log.Printf("Using WireGuard config from %s", *wgConfigPath)
-		iface, peer, err := xrayconf.ParseWireGuardConfig(*wgConfigPath)
-		if err != nil {
-			log.Fatalf("Failed to parse WireGuard config %s: %v", *wgConfigPath, err)
-		}
-		jsonConfig, err = xrayconf.BuildWireGuardXrayConfig(iface, peer, *listen, *httpSep, dnsList, queryStrategy, *debug, *proxyUser, *proxyPass, route, *fakeDNS, noiseMask)
-		if err != nil {
-			log.Fatal("Failed to build WireGuard Xray configuration from file:", err)
-		}
 	} else if *link != "" {
-		// Mode 3: vless/trojan/hysteria2 from link
+		// Mode 2: vless/trojan/hysteria2 from link
 		cfg, err := xrayconf.ParseProxyLink(*link)
 		if err != nil {
 			log.Fatal("Failed to parse proxy link:", err)
@@ -683,7 +523,7 @@ func main() {
 			log.Fatal("Failed to build Xray configuration:", err)
 		}
 	} else if parsedLocalSocks5 != "" {
-		// Mode 4: Standalone SOCKS5 proxy
+		// Mode 3: Standalone SOCKS5 proxy
 		log.Printf("Using standalone SOCKS5 upstream from %s", parsedLocalSocks5)
 		_, _, err := net.SplitHostPort(parsedLocalSocks5)
 		if err != nil {
@@ -694,7 +534,7 @@ func main() {
 			log.Fatal("Failed to build SOCKS5 Xray configuration:", err)
 		}
 	} else {
-		log.Fatal("No configuration provided. Use -link (vless/trojan/hysteria2), -wg (for WireGuard file), wg-* flags, -local-socks5 or -xray-json.")
+		log.Fatal("No configuration provided. Use -link (vless/trojan/hysteria2), -wg-* flags (WireGuard), -local-socks5 or -xray-json.")
 	}
 
 	// Drop geo entries naming categories the installed geo files lack, so one such rule doesn't
