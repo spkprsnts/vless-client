@@ -134,6 +134,7 @@ type FileConfig struct {
 	RouteBlock     string `yaml:"route_block"`
 	DPISocks       string `yaml:"dpi_socks"`
 	RouteDPI       string `yaml:"route_dpi"`
+	Routing        string `yaml:"routing"`
 	DPICheck       string `yaml:"dpi_check"`
 	DPIInterval    *int   `yaml:"dpi_check_interval"`
 	FakeDNS        *bool  `yaml:"fakedns"`
@@ -167,7 +168,7 @@ func loadFileConfig(path string, explicit bool) (*FileConfig, error) {
 
 // applyFileConfig fills flag values from the file config, skipping any flag the user
 // explicitly set on the command line (those always win).
-func applyFileConfig(fc *FileConfig, setFlags map[string]bool, link, wgConfigPath, wgPrivateKey, wgPublicKey, wgPresharedKey, wgEndpoint, wgAddress, listen, httpSep, dnsServers, dnsQueryStrategy, localAddress, directAddress, localSocks5, statsSocket, proxyUser, proxyPass, assetsPath, routeDirect, routeBlock, hcDestination, fragment, dpiSocks, routeDPI, dpiCheck *string, wgMTU, wgKeepAlive, hcInterval, muxConcurrency, dpiCheckInterval, tcpUserTimeout *int, debug, fakeDNS, socks5Chain *bool, xrayJSON, noise, serverResolveDoH, serverResolveIP *string) {
+func applyFileConfig(fc *FileConfig, setFlags map[string]bool, link, wgConfigPath, wgPrivateKey, wgPublicKey, wgPresharedKey, wgEndpoint, wgAddress, listen, httpSep, dnsServers, dnsQueryStrategy, localAddress, directAddress, localSocks5, statsSocket, proxyUser, proxyPass, assetsPath, routeDirect, routeBlock, hcDestination, fragment, dpiSocks, routeDPI, dpiCheck *string, wgMTU, wgKeepAlive, hcInterval, muxConcurrency, dpiCheckInterval, tcpUserTimeout *int, debug, fakeDNS, socks5Chain *bool, xrayJSON, noise, serverResolveDoH, serverResolveIP, routing *string) {
 	str := func(name string, dst *string, src string) {
 		if !setFlags[name] && src != "" {
 			*dst = src
@@ -212,6 +213,7 @@ func applyFileConfig(fc *FileConfig, setFlags map[string]bool, link, wgConfigPat
 	str("route-block", routeBlock, fc.RouteBlock)
 	str("dpi-socks", dpiSocks, fc.DPISocks)
 	str("route-dpi", routeDPI, fc.RouteDPI)
+	str("routing", routing, fc.Routing)
 	str("dpi-check", dpiCheck, fc.DPICheck)
 	intp("dpi-check-interval", dpiCheckInterval, fc.DPIInterval)
 	boolp("fakedns", fakeDNS, fc.FakeDNS)
@@ -376,6 +378,15 @@ func buildDNS(servers []string, queryStrategy string) map[string]any {
 	dns := map[string]any{"servers": servers}
 	if queryStrategy != "" {
 		dns["queryStrategy"] = queryStrategy
+	}
+	return dns
+}
+
+// dns builds the "dns" section for b: buildDNS, plus dns.tag when b needs one (see routingDNSTag).
+func (b builtRouting) dns(servers []string, queryStrategy string) map[string]any {
+	dns := buildDNS(servers, queryStrategy)
+	if b.dnsTag != "" {
+		dns["tag"] = b.dnsTag
 	}
 	return dns
 }
@@ -576,7 +587,7 @@ func dnsHijackTagged(outboundTag string) (outbound, rule map[string]any) {
 // Generate Xray configuration for WireGuard
 // noise, if set, is the -noise finalmask UDP mask: Xray's WireGuard outbound dials the peer
 // through its streamSettings' finalmask.
-func buildWireGuardXrayConfig(iface *WireGuardInterfaceConfig, peer *WireGuardPeerConfig, listenAddr, httpAddr string, dns []string, dnsQueryStrategy string, debug bool, authUser, authPass, routeDirect, routeBlock, dpiSocks, routeDPI string, fakeDNS bool, noise map[string]any) ([]byte, error) {
+func buildWireGuardXrayConfig(iface *WireGuardInterfaceConfig, peer *WireGuardPeerConfig, listenAddr, httpAddr string, dns []string, dnsQueryStrategy string, debug bool, authUser, authPass string, route routeSpec, fakeDNS bool, noise map[string]any) ([]byte, error) {
 	logLevel := "error"
 	logAccess := "none"
 	if debug {
@@ -618,20 +629,17 @@ func buildWireGuardXrayConfig(iface *WireGuardInterfaceConfig, peer *WireGuardPe
 	}
 	dnsOut, dnsRule := dnsHijack()
 	outbounds := []any{wgOutbound, dnsOut}
-	geoOutbounds, geoRules, domainStrategy := buildGeoRouting(routeDirect, routeBlock, dpiSocks, routeDPI)
-	outbounds = append(outbounds, geoOutbounds...)
-	routingRules := append([]any{dnsRule}, geoRules...)
-	routingRules = append(routingRules, map[string]any{
-		"type":        "field",
-		"network":     "tcp,udp",
-		"outboundTag": "proxy",
-	})
+	rt := route.build(map[string]any{"outboundTag": "proxy"})
+	outbounds = append(outbounds, rt.outbounds...)
+	routingRules := append([]any{dnsRule}, rt.rules...)
+	routingRules = append(routingRules, rt.final)
+	domainStrategy := rt.domainStrategy
 
 	// Full configuration
 	configJSON := map[string]any{
 		"log":   map[string]any{"loglevel": logLevel, "access": logAccess},
 		"stats": map[string]any{},
-		"dns":   buildDNS(dns, dnsQueryStrategy),
+		"dns":   rt.dns(dns, dnsQueryStrategy),
 		"policy": map[string]any{
 			"system": map[string]any{
 				"statsOutboundUplink":   true,
@@ -1276,13 +1284,10 @@ const (
 	dpiQUICIPRuleTag = "dpi-route-quic-ip"
 )
 
-// isDPIRuleTag reports whether tag belongs to a -route-dpi rule.
+// isDPIRuleTag reports whether tag belongs to a DPI rule: one of -route-dpi or of a -routing "dpi"
+// rule (see dpiRouteTagPrefix).
 func isDPIRuleTag(tag string) bool {
-	switch tag {
-	case dpiRuleTag, dpiQUICRuleTag, dpiIPRuleTag, dpiQUICIPRuleTag:
-		return true
-	}
-	return false
+	return tag == dpiRuleTag || strings.HasPrefix(tag, dpiRouteTagPrefix)
 }
 
 // defaultRouteDPI is what -dpi-socks routes when -route-dpi is empty: YouTube and Discord, as plain domains
@@ -1498,7 +1503,7 @@ func setDialerProxy(outbound map[string]any, tag string) {
 
 // Generate Xray configuration. When len(cfgs) > 1, enables load balancing with health checks.
 // resolve, if set, is -server-resolve-doh for the cfgs that have a ResolveStrategy.
-func buildXrayConfig(cfgs []*ProxyConfig, localSocks5, localSocks5User, localSocks5Pass, listenAddr, httpAddr string, dns []string, dnsQueryStrategy string, debug bool, hcInterval, muxConcurrency int, authUser, authPass, routeDirect, routeBlock, dpiSocks, routeDPI, hcDestination string, fakeDNS, socks5Chain, chainDualRoute bool, resolve *serverResolve) ([]byte, error) {
+func buildXrayConfig(cfgs []*ProxyConfig, localSocks5, localSocks5User, localSocks5Pass, listenAddr, httpAddr string, dns []string, dnsQueryStrategy string, debug bool, hcInterval, muxConcurrency int, authUser, authPass string, route routeSpec, hcDestination string, fakeDNS, socks5Chain, chainDualRoute bool, resolve *serverResolve) ([]byte, error) {
 	logLevel := "error"
 	logAccess := "none"
 	if debug {
@@ -1564,13 +1569,19 @@ func buildXrayConfig(cfgs []*ProxyConfig, localSocks5, localSocks5User, localSoc
 	dnsOut, dnsRule := dnsHijack()
 	outbounds = append(outbounds, dnsOut)
 
-	geoOutbounds, geoRules, domainStrategy := buildGeoRouting(routeDirect, routeBlock, dpiSocks, routeDPI)
-	outbounds = append(outbounds, geoOutbounds...)
+	// The tunnel's traffic goes to the balancer when there are two routes, else to "proxy".
+	proxyTarget := map[string]any{"outboundTag": "proxy"}
+	if len(tags) > 1 {
+		proxyTarget = map[string]any{"balancerTag": "balancer"}
+	}
+	rt := route.build(proxyTarget)
+	outbounds = append(outbounds, rt.outbounds...)
+	domainStrategy := rt.domainStrategy
 
 	configJSON := map[string]any{
 		"log":   map[string]any{"loglevel": logLevel, "access": logAccess},
 		"stats": map[string]any{},
-		"dns":   buildDNS(finalDNS, dnsQueryStrategy),
+		"dns":   rt.dns(finalDNS, dnsQueryStrategy),
 		"policy": map[string]any{
 			"system": map[string]any{
 				"statsOutboundUplink":   true,
@@ -1581,7 +1592,8 @@ func buildXrayConfig(cfgs []*ProxyConfig, localSocks5, localSocks5User, localSoc
 		"outbounds": outbounds,
 	}
 
-	routingRules := append([]any{dnsRule}, geoRules...)
+	routingRules := append([]any{dnsRule}, rt.rules...)
+	routingRules = append(routingRules, rt.final)
 
 	// Add load balancer with health-check-based selection when two configs are provided.
 	if len(tags) > 1 {
@@ -1605,17 +1617,6 @@ func buildXrayConfig(cfgs []*ProxyConfig, localSocks5, localSocks5User, localSoc
 				},
 			},
 		}
-		routingRules = append(routingRules, map[string]any{
-			"type":        "field",
-			"network":     "tcp,udp",
-			"balancerTag": "balancer",
-		})
-	} else {
-		routingRules = append(routingRules, map[string]any{
-			"type":        "field",
-			"network":     "tcp,udp",
-			"outboundTag": "proxy",
-		})
 	}
 
 	if r, ok := configJSON["routing"].(map[string]any); ok {
@@ -1633,7 +1634,7 @@ func buildXrayConfig(cfgs []*ProxyConfig, localSocks5, localSocks5User, localSoc
 }
 
 // Generate Xray configuration for a standalone SOCKS5 upstream proxy
-func buildSocks5XrayConfig(localSocks5, localSocks5User, localSocks5Pass, listenAddr, httpAddr string, dns []string, dnsQueryStrategy string, debug bool, authUser, authPass, routeDirect, routeBlock, dpiSocks, routeDPI string, fakeDNS bool) ([]byte, error) {
+func buildSocks5XrayConfig(localSocks5, localSocks5User, localSocks5Pass, listenAddr, httpAddr string, dns []string, dnsQueryStrategy string, debug bool, authUser, authPass string, route routeSpec, fakeDNS bool) ([]byte, error) {
 	logLevel := "error"
 	logAccess := "none"
 	if debug {
@@ -1656,22 +1657,22 @@ func buildSocks5XrayConfig(localSocks5, localSocks5User, localSocks5Pass, listen
 		buildSocks5Outbound("proxy", localSocks5, localSocks5User, localSocks5Pass),
 		dnsOut,
 	}
-	geoOutbounds, geoRules, domainStrategy := buildGeoRouting(routeDirect, routeBlock, dpiSocks, routeDPI)
-	outbounds = append(outbounds, geoOutbounds...)
-	routingRules := append([]any{dnsRule}, geoRules...)
-	routingRules = append(routingRules, map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "proxy"})
+	rt := route.build(map[string]any{"outboundTag": "proxy"})
+	outbounds = append(outbounds, rt.outbounds...)
+	routingRules := append([]any{dnsRule}, rt.rules...)
+	routingRules = append(routingRules, rt.final)
 
 	configJSON := map[string]any{
 		"log":   map[string]any{"loglevel": logLevel, "access": logAccess},
 		"stats": map[string]any{},
-		"dns":   buildDNS(tcpDNS, dnsQueryStrategy),
+		"dns":   rt.dns(tcpDNS, dnsQueryStrategy),
 		"policy": map[string]any{
 			"system": map[string]any{"statsOutboundUplink": true, "statsOutboundDownlink": true},
 		},
 		"inbounds":  inbounds,
 		"outbounds": outbounds,
 		"routing": map[string]any{
-			"domainStrategy": domainStrategy,
+			"domainStrategy": rt.domainStrategy,
 			"rules":          routingRules,
 		},
 	}
@@ -1871,6 +1872,7 @@ func main() {
 	routeBlock := flag.String("route-block", "", "Comma-separated match entries (geosite:name, geoip:name, plain domain, or CIDR) that are blocked entirely")
 	dpiSocks := flag.String("dpi-socks", "", "Local SOCKS5 DPI-bypass proxy host:port (e.g. ByeDPI) that -route-dpi traffic is sent through while it can reach -dpi-check; otherwise that traffic goes through the tunnel. Empty = off")
 	routeDPI := flag.String("route-dpi", "", "Comma-separated match entries (same syntax as -route-direct) sent through -dpi-socks; empty = built-in YouTube and Discord domain list")
+	routingPath := flag.String("routing", "", `Path to a JSON file of ordered routing rules ({"default":"proxy"|"direct","rules":[{"action":"proxy"|"direct"|"block"|"dpi","domain":[...],"ip":[...],"port":"443","network":"udp","protocol":["bittorrent"]}]}), first match wins; replaces -route-direct/-route-block/-route-dpi`)
 	dpiCheck := flag.String("dpi-check", "https://www.youtube.com/generate_204", "URL fetched through -dpi-socks to tell whether the DPI-bypass path works; must be a site outside mobile whitelists")
 	dpiCheckInterval := flag.Int("dpi-check-interval", 30, "Seconds between -dpi-check probes")
 	fakeDNS := flag.Bool("fakedns", false, "Serve synthetic IPs for DNS lookups instead of resolving for real, recovering the domain via sniffing for routing (useful for apps/protocols that resolve via IP before connecting)")
@@ -1902,7 +1904,7 @@ func main() {
 			listen, httpSep, dnsServers, dnsQueryStrategy, localAddress, directAddress, localSocks5, statsSocket, proxyUser, proxyPass,
 			assetsPath, routeDirect, routeBlock, hcDestination, fragment, dpiSocks, routeDPI, dpiCheck,
 			wgMTU, wgKeepAlive, hcInterval, muxConcurrency, dpiCheckInterval, tcpUserTimeout, debug, fakeDNS, socks5Chain, xrayJSON,
-			noise, serverResolveDoH, serverResolveIP)
+			noise, serverResolveDoH, serverResolveIP, routingPath)
 		log.Printf("Loaded config file %s", *configPath)
 	}
 
@@ -1976,6 +1978,14 @@ func main() {
 		return
 	}
 
+	routingCfg, routingNotes, err := loadRoutingFlag(*routingPath, *xrayJSON != "", *routeDirect, *routeBlock, *routeDPI)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, n := range routingNotes {
+		log.Println(n)
+	}
+
 	if *xrayJSON != "" {
 		// The config brings its own outbounds, so every flag that builds one conflicts with it.
 		conflicts := []struct {
@@ -2035,10 +2045,23 @@ func main() {
 		if domains, ips := parseRouteSpec(routeDPIList); len(domains) == 0 && len(ips) == 0 {
 			routeDPIList, label = defaultRouteDPI, "YouTube, Discord (built-in list)"
 		}
-		log.Printf("DPI route: %s for %s (check %s every %ds)", dpiSocksAddr, label, *dpiCheck, *dpiCheckInterval)
+		if routingCfg != nil {
+			routeDPIList = ""
+			if label = routingDPILabel(routingCfg); label == "" {
+				// Nothing to send through it: no dpi-out, no checks.
+				dpiSocksAddr = ""
+				log.Println(`warning: -dpi-socks has no effect: the -routing file has no enabled "dpi" rules`)
+			}
+		}
+		if dpiSocksAddr != "" {
+			log.Printf("DPI route: %s for %s (check %s every %ds)", dpiSocksAddr, label, *dpiCheck, *dpiCheckInterval)
+		}
 	} else if *routeDPI != "" {
 		log.Println("warning: -route-dpi has no effect without -dpi-socks and will be ignored")
+	} else if routingCfg != nil && len(routingCfg.dpiRules()) > 0 {
+		log.Println(`warning: the -routing file's "dpi" rules have no effect without -dpi-socks and are skipped`)
 	}
+	route := routeSpec{direct: *routeDirect, block: *routeBlock, dpiSocks: dpiSocksAddr, dpi: routeDPIList, file: routingCfg}
 
 	var parsedLocalSocks5, localSocks5User, localSocks5Pass string
 	if *localSocks5 != "" {
@@ -2130,7 +2153,7 @@ func main() {
 			Endpoint:     *wgEndpoint,
 			KeepAlive:    *wgKeepAlive,
 		}
-		jsonConfig, err = buildWireGuardXrayConfig(iface, peer, *listen, *httpSep, dnsList, queryStrategy, *debug, *proxyUser, *proxyPass, *routeDirect, *routeBlock, dpiSocksAddr, routeDPIList, *fakeDNS, noiseMask)
+		jsonConfig, err = buildWireGuardXrayConfig(iface, peer, *listen, *httpSep, dnsList, queryStrategy, *debug, *proxyUser, *proxyPass, route, *fakeDNS, noiseMask)
 		if err != nil {
 			log.Fatal("Failed to build WireGuard Xray configuration from flags:", err)
 		}
@@ -2141,7 +2164,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("Failed to parse WireGuard config %s: %v", *wgConfigPath, err)
 		}
-		jsonConfig, err = buildWireGuardXrayConfig(iface, peer, *listen, *httpSep, dnsList, queryStrategy, *debug, *proxyUser, *proxyPass, *routeDirect, *routeBlock, dpiSocksAddr, routeDPIList, *fakeDNS, noiseMask)
+		jsonConfig, err = buildWireGuardXrayConfig(iface, peer, *listen, *httpSep, dnsList, queryStrategy, *debug, *proxyUser, *proxyPass, route, *fakeDNS, noiseMask)
 		if err != nil {
 			log.Fatal("Failed to build WireGuard Xray configuration from file:", err)
 		}
@@ -2265,7 +2288,7 @@ func main() {
 		}
 
 		resolveCfgs = cfgs
-		jsonConfig, err = buildXrayConfig(cfgs, parsedLocalSocks5, localSocks5User, localSocks5Pass, *listen, *httpSep, dnsList, queryStrategy, *debug, *hcInterval, *muxConcurrency, *proxyUser, *proxyPass, *routeDirect, *routeBlock, dpiSocksAddr, routeDPIList, *hcDestination, *fakeDNS, *socks5Chain, chainDualRoute, resolve)
+		jsonConfig, err = buildXrayConfig(cfgs, parsedLocalSocks5, localSocks5User, localSocks5Pass, *listen, *httpSep, dnsList, queryStrategy, *debug, *hcInterval, *muxConcurrency, *proxyUser, *proxyPass, route, *hcDestination, *fakeDNS, *socks5Chain, chainDualRoute, resolve)
 		if err != nil {
 			log.Fatal("Failed to build Xray configuration:", err)
 		}
@@ -2276,7 +2299,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("Invalid -local-socks5 %q: %v", *localSocks5, err)
 		}
-		jsonConfig, err = buildSocks5XrayConfig(parsedLocalSocks5, localSocks5User, localSocks5Pass, *listen, *httpSep, dnsList, queryStrategy, *debug, *proxyUser, *proxyPass, *routeDirect, *routeBlock, dpiSocksAddr, routeDPIList, *fakeDNS)
+		jsonConfig, err = buildSocks5XrayConfig(parsedLocalSocks5, localSocks5User, localSocks5Pass, *listen, *httpSep, dnsList, queryStrategy, *debug, *proxyUser, *proxyPass, route, *fakeDNS)
 		if err != nil {
 			log.Fatal("Failed to build SOCKS5 Xray configuration:", err)
 		}

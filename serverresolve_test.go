@@ -90,7 +90,7 @@ func linkConfig(t *testing.T, link string, chainedOnly bool, o directDialOptions
 		localSocks5 = "127.0.0.1:1081"
 	}
 	raw, err := buildXrayConfig(cfgs, localSocks5, "", "", "127.0.0.1:1080", "", []string{"8.8.8.8"}, o.queryStrategy, false, 30, 0, "", "",
-		"", "", "", "", "http://x/", false, chainedOnly, false, o.resolve)
+		routeSpec{}, "http://x/", false, chainedOnly, false, o.resolve)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +248,7 @@ func TestServerResolveDualRouteChain(t *testing.T) {
 	cfgs := []*ProxyConfig{cfg}
 	applyDirectDialOptions(cfgs, false, directDialOptions{resolve: mustResolve(t, "https://dns.example.com/dns-query", "")})
 	raw, err := buildXrayConfig(cfgs, "127.0.0.1:1081", "", "", "127.0.0.1:1080", "", []string{"8.8.8.8"}, "", false, 30, 0, "", "",
-		"", "", "", "", "http://x/", false, true, true, mustResolve(t, "https://dns.example.com/dns-query", ""))
+		routeSpec{}, "http://x/", false, true, true, mustResolve(t, "https://dns.example.com/dns-query", ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,11 +414,11 @@ func TestServerResolveFileConfig(t *testing.T) {
 	var s [25]string
 	var n [6]int
 	var b [3]bool
-	var xrayJSON, noise, doh, ip string
+	var xrayJSON, noise, doh, ip, routing string
 	ip = "9.9.9.9"
 	applyFileConfig(fc, map[string]bool{"server-resolve-ip": true},
 		&s[0], &s[1], &s[2], &s[3], &s[4], &s[5], &s[6], &s[7], &s[8], &s[9], &s[10], &s[11], &s[12], &s[13], &s[14], &s[15], &s[16], &s[17], &s[18], &s[19], &s[20], &s[21], &s[22], &s[23], &s[24],
-		&n[0], &n[1], &n[2], &n[3], &n[4], &n[5], &b[0], &b[1], &b[2], &xrayJSON, &noise, &doh, &ip)
+		&n[0], &n[1], &n[2], &n[3], &n[4], &n[5], &b[0], &b[1], &b[2], &xrayJSON, &noise, &doh, &ip, &routing)
 	if doh != fc.ResolveDoH || noise != fc.Noise {
 		t.Errorf("file values not applied: doh %q, noise %q", doh, noise)
 	}

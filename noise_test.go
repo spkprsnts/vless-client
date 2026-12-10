@@ -170,7 +170,7 @@ func TestNoiseWireGuard(t *testing.T) {
 	iface := &WireGuardInterfaceConfig{PrivateKey: "aGVsbG8gd29ybGQgaGVsbG8gd29ybGQgaGVsbG8gd28=", Address: []string{"10.0.0.2/32"}}
 	peer := &WireGuardPeerConfig{PublicKey: "aGVsbG8gd29ybGQgaGVsbG8gd29ybGQgaGVsbG8gd28=", Endpoint: "203.0.113.7:51820"}
 	for _, n := range []map[string]any{nil, noise} {
-		raw, err := buildWireGuardXrayConfig(iface, peer, "127.0.0.1:1080", "", []string{"8.8.8.8"}, "", false, "", "", "", "", "", "", false, n)
+		raw, err := buildWireGuardXrayConfig(iface, peer, "127.0.0.1:1080", "", []string{"8.8.8.8"}, "", false, "", "", routeSpec{}, false, n)
 		if err != nil {
 			t.Fatal(err)
 		}

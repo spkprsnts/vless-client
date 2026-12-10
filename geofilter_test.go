@@ -330,7 +330,7 @@ func TestGeoFilterRouteFlags(t *testing.T) {
 	build := func(routeDirect, routeDPI string) []byte {
 		t.Helper()
 		raw, err := buildXrayConfig([]*ProxyConfig{cfg}, "", "", "", "127.0.0.1:1080", "", []string{"8.8.8.8"}, "", false, 30, 0, "", "",
-			routeDirect, "", "127.0.0.1:1082", routeDPI, "http://x/", false, false, false, nil)
+			routeSpec{direct: routeDirect, dpiSocks: "127.0.0.1:1082", dpi: routeDPI}, "http://x/", false, false, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

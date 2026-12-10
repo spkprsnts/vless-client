@@ -54,7 +54,7 @@ mux: 0                          # mux concurrency; 0 disables. Not applicable to
 # --- Mode: ready-made Xray config (e.g. one entry of a Remnawave/Marzban JSON subscription) ---
 # Its outbounds, routing, balancers, observatory and DNS are used as they are; its inbounds, log,
 # api, reverse and metrics are replaced or removed. Can't be combined with link, wg*, local_socks5,
-# local_address, direct_address or socks5_chain; route_direct, route_block, fragment, noise,
+# local_address, direct_address or socks5_chain; route_direct, route_block, routing, fragment, noise,
 # server_resolve_doh, mux and hc_* are ignored. See README, "Ready-made Xray config".
 xray_json: ""                   # path to a file with one JSON object
 
@@ -99,3 +99,9 @@ dpi_socks: ""                   # host:port, e.g. "127.0.0.1:1081"
 route_dpi: ""                   # same syntax as route_direct; empty = built-in YouTube and Discord domain list
 dpi_check: "https://www.youtube.com/generate_204"  # must be a site outside mobile whitelists
 dpi_check_interval: 30          # seconds
+
+# Ordered routing rules from a JSON file instead of route_direct/route_block/route_dpi (using it
+# together with any of them is an error): {"default": "proxy"|"direct", "rules": [{"action":
+# "proxy"|"direct"|"block"|"dpi", "domain": [...], "ip": [...], "port": "443", "network": "udp",
+# "protocol": ["bittorrent"]}, ...]}. First matching rule wins. See README, "Ordered routing rules".
+routing: ""                     # path to the JSON file; empty = off

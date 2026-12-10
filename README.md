@@ -313,7 +313,9 @@ cp config.example.yaml config.yaml
 
 `-route-direct` and `-route-block` (or `route_direct`/`route_block` in the YAML config) let you bypass or
 drop traffic before it reaches the tunnel, using the same rule syntax as Xray's `routing.rules`. This works
-in every mode (VLESS/Trojan/Hysteria2, WireGuard, and standalone SOCKS5).
+in every mode (VLESS/Trojan/Hysteria2, WireGuard, and standalone SOCKS5). For ordered rules with ports,
+networks, protocols or "direct by default", use a [`-routing` file](#ordered-routing-rules--routing)
+instead.
 
 Each is a comma-separated list of entries:
 
@@ -398,6 +400,120 @@ must be a site outside such whitelists, so don't use `connectivitycheck.gstatic.
   -assets-path /etc/xray/assets \
   -dpi-socks 127.0.0.1:1081 -route-dpi "geosite:youtube"
 ```
+
+## Ordered routing rules (`-routing`)
+
+`-routing <file.json>` (`routing:` in YAML) reads a list of routing rules, like the rule list of v2rayNG or
+NekoBox. It replaces `-route-direct`, `-route-block` and `-route-dpi`: giving it together with any of them
+(on the command line or in YAML) is a startup error. Those flags keep working as before without it. The
+file is read once at startup; a file that can't be read, isn't valid JSON or has an invalid rule is a
+startup error naming the rule (counted from 1, with its `name` if it has one) and what's wrong:
+
+```
+Invalid -routing file routing.json: rule 2 ("Торренты"): invalid "port" "70000": port 70000 is out of range 1-65535
+```
+
+```json
+{
+  "default": "proxy",
+  "rules": [
+    { "name": "Block QUIC", "enabled": true, "action": "block", "network": "udp", "port": "443" },
+    { "name": "Torrents direct", "action": "direct", "protocol": ["bittorrent"] },
+    {
+      "action": "direct",
+      "domain": ["geosite:category-ru", "domain:example.ru", "full:a.b.c", "keyword:bank", "regexp:^.+\\.ru$"],
+      "ip": ["geoip:ru", "geoip:private", "10.0.0.0/8", "1.2.3.4"]
+    },
+    { "action": "dpi" }
+  ]
+}
+```
+
+**Top level:**
+
+- `default`: `"proxy"` (also when absent) or `"direct"`, where traffic no rule matches goes.
+- `rules`: a list, may be empty or absent.
+
+**Rule fields:**
+
+| Field | Value |
+|---|---|
+| `action` | Required: `"proxy"`, `"direct"`, `"block"` or `"dpi"` |
+| `enabled` | `true` by default. A rule with `false` is skipped entirely (it still has to be well-formed JSON with known fields) |
+| `name` | Free text, only for messages |
+| `domain` | List in Xray's syntax: `geosite:`, `domain:`, `full:`, `keyword:`, `regexp:`, `dotless:`, a bare domain, `ext:<file>:<category>`. An empty entry, an IP, a `geoip:` entry or an invalid `regexp:` is an error |
+| `ip` | List of `geoip:` (`geoip:!ru` negates), IPv4/IPv6 addresses and CIDRs, `ext:<file>:<category>`. Anything else is an error |
+| `port` | String in Xray's syntax: `"443"`, `"80,443"`, `"1000-2000,8443"` (a plain number works too). Ports are 1-65535, a range must not end before it starts |
+| `network` | `"tcp"`, `"udp"` or `"tcp,udp"` (order and spaces don't matter) |
+| `protocol` | List of `"http"`, `"tls"`, `"quic"`, `"bittorrent"` |
+
+Unknown fields are errors, so a misspelt condition can't silently widen its rule to everything. An
+empty list or empty string counts as no condition. A rule without a single condition is an error, except
+for `"dpi"` (see below). `action`, `default`, `network` and `protocol` are case-insensitive.
+
+**Matching.** Rules are checked in file order and the first one that matches wins. Before them there is
+only the DNS hijack rule (see [DNS](#dns)); after them, the final rule that sends everything else to
+`default`. The conditions of a rule are ANDed and the values inside one condition ORed: `"network":
+"udp", "port": "443"` is UDP to port 443, `"protocol": ["quic", "tls"]` is QUIC or TLS. The exception is
+`domain` and `ip`: like the `-route-*` lists, a rule with both means "these sites **or** these addresses".
+It becomes two Xray rules with the same action, the `domain` one first, then the `ip` one, both with the
+rule's `port`, `network` and `protocol`. When any rule has `ip`, `domainStrategy` is `IPIfNonMatch`
+(domains are resolved to check them against `ip`), otherwise `AsIs`.
+
+**Actions:**
+
+- `proxy`: through the tunnel, where the final rule sends traffic without `-routing`: the `proxy`
+  outbound, or the dual-route balancer (`-direct-address`, `-local-socks5` with `-link`, `-socks5-chain`
+  with `-direct-address`).
+- `direct`: straight out, through the freedom outbound `bypass-out` (the same one `-route-direct` uses).
+- `block`: dropped, through the blackhole outbound `block-out`.
+- `dpi`: through `-dpi-socks`, exactly like `-route-dpi` (see [DPI bypass route](#dpi-bypass-route)): a
+  copy of the rule limited to UDP 443 goes right before it to `block-out`, so QUIC can't bypass ByeDPI
+  (left out when the rule can't match UDP 443 anyway, e.g. `"network": "tcp"` or `"port": "80"`); while
+  `-dpi-check` fails, these rules are taken out of the live router and their traffic falls through to the
+  rules after them. A `dpi` rule without any condition takes the built-in YouTube and Discord list as its
+  `domain`. Without `-dpi-socks`, `dpi` rules are skipped with one warning; with `-dpi-socks` but no
+  enabled `dpi` rule, `-dpi-socks` does nothing (also with a warning). There may be several `dpi` rules.
+
+Outbounds are only added when a rule uses them (or `"default": "direct"` for `bypass-out`). An empty
+`rules` with `"default": "proxy"` gives exactly the config of a run without any routing flags.
+
+**DPI rule tags.** Xray refuses a repeated `ruleTag`, so each half of each `dpi` rule has its own, `n`
+being the rule's number in the file: `dpi-route-<n>` (domain half), `dpi-route-<n>-ip` (ip half),
+`dpi-route-<n>-quic` and `dpi-route-<n>-ip-quic` (their QUIC copies). `-route-dpi` keeps its tags
+`dpi-route`, `dpi-route-ip`, `dpi-route-quic`, `dpi-route-quic-ip`. The DPI check switches every rule
+whose tag is `dpi-route` or starts with `dpi-route-`; with `-dpi-socks`, a [`-xray-json`](#ready-made-xray-config)
+config can't use such tags itself.
+
+**`"default": "direct"`.** The final rule goes to `bypass-out`, the DNS hijack rule stays first, and a
+dual route keeps its balancer and health checks for the `proxy` rules. Xray's own DNS queries to the
+`-dns` servers (UDP, or `tcp://` with `-local-socks5`) pass through routing too: their inbound tag is
+`dns.tag`, which vless-client doesn't otherwise set, so Xray gives them a random `xray.system.<uuid>` tag,
+no rule matches it, and they reach the final rule. Without `-routing` (or with `"default": "proxy"`) that
+is the tunnel; with `"default": "direct"` it would be `bypass-out`, a leak, and on whitelisted networks a
+DNS that doesn't work. So with `"default": "direct"` the config sets `dns.tag` to `dns-query` and puts a
+rule for that inbound tag right after the DNS hijack rule, ahead of the file's rules, that sends the
+queries through the tunnel (`proxy` or the balancer). The `-server-resolve-doh` server keeps its own tag
+and route.
+
+**Missing geo categories.** The rules go through the same [filter](#missing-categories) as the `-route-*`
+lists, with the same log lines. Each half of a `domain`+`ip` rule is filtered on its own: a half whose list
+is left empty is removed with all its other conditions, never kept as "matches everything".
+`{"action": "block", "domain": ["geosite:missing"], "port": "443"}` is removed, it does not end up
+blocking all of port 443.
+
+**Protocols and sniffing.** `protocol` matches what Xray's sniffer found in the first packet of the
+connection. Sniffing is on for the SOCKS5 and HTTP inbounds, with `destOverride` `http`, `tls`, `quic`
+(and `fakedns` with `-fakedns`). `destOverride` only decides which sniffed domains replace the destination
+address. Xray runs all of its sniffers anyway: HTTP (`http1`/`http2`, both matched by `"http"`) and TLS for
+TCP, QUIC for UDP, and BitTorrent for both: the TCP handshake (`\x13BitTorrent protocol`) and uTP over UDP.
+So `bittorrent` works without changing anything, and the destination override of the other protocols
+stays as it was (BitTorrent has no domain to override with). Encrypted BitTorrent (MSE/PE) and DHT
+aren't recognised as `bittorrent`, and HTTP trackers are seen as `http`; for those, use ports. Protocols where the server
+speaks first (SMTP, SSH banners, ...) give the sniffer nothing to look at and match no `protocol`.
+
+`-xray-json` ignores `-routing` with a warning (the config brings its own routing). `-test-links` and
+`-test-configs` don't use it.
 
 ## DNS
 
@@ -557,7 +673,7 @@ of outbounds, the default outbound's tag and whether there are balancers.
 |---|---|
 | Work as usual | `-listen`, `-http`, `-proxy-user`/`-proxy-pass`, `-stats-socket`, `-assets-path`, `-debug`, `-dpi-socks`/`-route-dpi`/`-dpi-check`/`-dpi-check-interval`, `-fakedns`, `-tcp-user-timeout` |
 | Used only if the config doesn't set it | `-dns` (only without a `dns` section), `-dns-query-strategy` (only without `dns.queryStrategy`); `-fakedns` puts `fakedns` first in the config's `dns.servers` |
-| Ignored with a warning | `-route-direct`, `-route-block`, `-fragment`, `-noise`, `-server-resolve-doh`, `-mux`, `-hc-interval`, `-hc-destination` |
+| Ignored with a warning | `-route-direct`, `-route-block`, `-routing`, `-fragment`, `-noise`, `-server-resolve-doh`, `-mux`, `-hc-interval`, `-hc-destination` |
 | Fatal error | `-link`, `-wg`/`-wg-*`, `-local-socks5`, `-local-address`, `-direct-address`, `-socks5-chain` |
 
 `-tcp-user-timeout` is applied to `vless`, `vmess`, `trojan` and `shadowsocks` outbounds (except over mKCP)
@@ -647,6 +763,7 @@ line.
 | `-route-block` | | Comma-separated match entries (same syntax) that are dropped entirely |
 | `-dpi-socks` | | Local SOCKS5 DPI-bypass proxy `host:port` (e.g. ByeDPI); see [DPI bypass route](#dpi-bypass-route) |
 | `-route-dpi` | *(YouTube, Discord)* | Comma-separated match entries (same syntax) sent through `-dpi-socks`; ignored without it |
+| `-routing` | | Path to a JSON file of ordered routing rules (actions `proxy`/`direct`/`block`/`dpi`; conditions `domain`, `ip`, `port`, `network`, `protocol`; `default` `proxy` or `direct`); replaces `-route-direct`/`-route-block`/`-route-dpi`. See [Ordered routing rules](#ordered-routing-rules--routing) |
 | `-dpi-check` | `https://www.youtube.com/generate_204` | URL fetched through `-dpi-socks` to check that the bypass path works |
 | `-dpi-check-interval` | `30` | Seconds between `-dpi-check` probes |
 | `-test-links` | | Check the real delay of each link in this file (`-` = stdin) and exit; see [Link latency test](#link-latency-test) |
