@@ -1,4 +1,4 @@
-package main
+package xrayconf
 
 import (
 	"context"
@@ -20,6 +20,8 @@ import (
 	core "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/infra/conf/serial"
+
+	"vless-client/internal/testutil"
 )
 
 // answeringDoH is a DNS-over-HTTPS server without TLS (h2c, which Xray's "h2c+local://" client
@@ -96,44 +98,43 @@ func dnsAnswer(query []byte, ip net.IP) (resp []byte, isA, ok bool) {
 // before Start and started after it (started: when; lines: its log line).
 type warmupInstance struct {
 	server  *core.Instance
-	warmup  *serverResolveDNS
+	warmup  *ServerResolveDNS
 	started time.Time
 	lines   chan string
 }
 
 // startWarmupInstance starts a warmupInstance. dohAddress, if set, replaces the DoH server's
 // address in Xray's config (for h2c).
-func startWarmupInstance(t *testing.T, uuid, host string, port int, r *serverResolve, dohAddress string) *warmupInstance {
+func startWarmupInstance(t *testing.T, uuid, host string, port int, r *ServerResolve, dohAddress string) *warmupInstance {
 	t.Helper()
-	cfg, err := parseProxyLink(fmt.Sprintf("vless://%s@%s:%d?security=none&type=tcp&encryption=none", uuid, host, port))
+	cfg, err := ParseProxyLink(fmt.Sprintf("vless://%s@%s:%d?security=none&type=tcp&encryption=none", uuid, host, port))
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Set directly: main leaves -local-address ("localhost") alone, the hanging test uses it.
-	cfg.ResolveStrategy = serverResolveStrategy("")
+	cfg.ResolveStrategy = ServerResolveStrategy("")
 	// -dns is never asked for the server's domain (finalQuery), so this one isn't either.
-	xcfg := map[string]any{"dns": buildDNS([]string{"192.0.2.1"}, ""), "outbounds": []any{buildOutbound(cfg, "proxy", 0)}}
-	applyServerResolve(xcfg, r, resolveDomains([]*ProxyConfig{cfg}), serverResolveWarmupMs)
+	xcfg := map[string]any{"dns": BuildDNS([]string{"192.0.2.1"}, ""), "outbounds": []any{BuildOutbound(cfg, "proxy", 0)}}
+	ApplyServerResolve(xcfg, r, ResolveDomains([]*ProxyConfig{cfg}), serverResolveWarmupMs)
 	if dohAddress != "" {
 		servers := xcfg["dns"].(map[string]any)["servers"].([]any)
 		servers[len(servers)-1].(map[string]any)["address"] = dohAddress
 	}
 	xcfg["log"] = map[string]any{"loglevel": "none", "access": "none"}
-	config, err := serial.LoadJSONConfig(strings.NewReader(mustJSON(t, xcfg)))
+	config, err := serial.LoadJSONConfig(strings.NewReader(testutil.MustJSON(t, xcfg)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	config.App = withoutLogApp(config.App)
+	config.App = WithoutLogApp(config.App)
 
-	// The warm-up sets xray-core's process-wide dialer: no other check may run meanwhile.
-	testInstanceLock.Lock()
-	t.Cleanup(testInstanceLock.Unlock)
+	// The warm-up sets xray-core's process-wide dialer. Nothing else in this package's tests runs
+	// alongside (no -test-links checks here, which take linktest's instance lock for that).
 	server, err := core.New(config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { server.Close() })
-	w := newServerWarmup(server, []*ProxyConfig{cfg})
+	w := NewServerWarmup(server, []*ProxyConfig{cfg})
 	if w == nil {
 		t.Fatal("no warm-up for a domain resolved through DoH")
 	}
@@ -142,7 +143,7 @@ func startWarmupInstance(t *testing.T, uuid, host string, port int, r *serverRes
 	}
 	inst := &warmupInstance{server: server, warmup: w, lines: make(chan string, 4)}
 	inst.started = time.Now()
-	w.start(func(format string, args ...any) { inst.lines <- fmt.Sprintf(format, args...) })
+	w.StartWarmUp(func(format string, args ...any) { inst.lines <- fmt.Sprintf(format, args...) })
 	if d := time.Since(inst.started); d > 100*time.Millisecond {
 		t.Errorf("starting the warm-up took %v: it must not hold up the start", d)
 	}
@@ -189,9 +190,9 @@ func (inst *warmupInstance) line(t *testing.T) string {
 func TestServerWarmupColdDoH(t *testing.T) {
 	const uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
 	const host = "vpn.warmup.invalid"
-	port := startVLESSServer(t, uuid)
-	target, _ := delayServer(t, measurableDelay)
-	cold := serverResolveTimeoutMs*time.Millisecond + time.Second
+	port := testutil.StartVLESSServer(t, uuid)
+	target, _ := testutil.DelayServer(t, testutil.MeasurableDelay)
+	cold := ServerResolveTimeoutMs*time.Millisecond + time.Second
 	doh := startAnsweringDoH(t, net.IPv4(127, 0, 0, 1), cold)
 
 	systemDNS := recordSystemDNS(t)
@@ -256,11 +257,11 @@ func recordSystemDNS(t *testing.T) *atomic.Int32 {
 // (the server is "localhost"), and the next ones don't wait for DoH at all.
 func TestServerWarmupHangingDoH(t *testing.T) {
 	const uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
-	port := startVLESSServer(t, uuid)
-	target, _ := delayServer(t, measurableDelay)
-	hanging := startFakeDoH(t, true)
+	port := testutil.StartVLESSServer(t, uuid)
+	target, _ := testutil.DelayServer(t, testutil.MeasurableDelay)
+	hanging := testutil.StartFakeDoH(t, true)
 
-	r := mustResolve(t, fmt.Sprintf("https://127.0.0.1:%d/dns-query", hanging.port), "")
+	r := mustResolve(t, fmt.Sprintf("https://127.0.0.1:%d/dns-query", hanging.Port), "")
 	inst := startWarmupInstance(t, uuid, "localhost", port, r, "")
 
 	if err := inst.get(target.URL); err != nil {
@@ -283,21 +284,21 @@ func TestServerWarmupHangingDoH(t *testing.T) {
 		if err := inst.get(target.URL); err != nil {
 			t.Fatalf("connection %d: %v", i+2, err)
 		}
-		if d := time.Since(start); d > serverResolveTimeoutMs*time.Millisecond/2 {
+		if d := time.Since(start); d > ServerResolveTimeoutMs*time.Millisecond/2 {
 			t.Errorf("connection %d took %v: with DoH not answering it shouldn't wait for it", i+2, d)
 		}
 	}
-	if hanging.conns.Load() == 0 {
+	if hanging.Conns.Load() == 0 {
 		t.Error("the DoH server was never asked")
 	}
 }
 
-// TestServerWarmupLookupBounds checks serverResolveDNS's waits after the warm-up with a stub DNS:
+// TestServerWarmupLookupBounds checks ServerResolveDNS's waits after the warm-up with a stub DNS:
 // other domains pass through, a slow answer is given up on after the ordinary timeout, then
 // lookups don't wait while DoH doesn't answer, and wait again once it does.
 func TestServerWarmupLookupBounds(t *testing.T) {
 	inner := &stubDNS{delay: map[string]time.Duration{}}
-	w := &serverResolveDNS{
+	w := &ServerResolveDNS{
 		Client:   inner,
 		domains:  map[string]*serverDomain{"vpn.example.com": {name: "vpn.example.com", strategy: "UseIPv4v6"}},
 		deadline: time.Now(),
@@ -307,7 +308,7 @@ func TestServerWarmupLookupBounds(t *testing.T) {
 	v4 := dns.IPOption{IPv4Enable: true}
 
 	// Other domains pass through untouched, however long they take.
-	inner.set("other.example.com", 2*serverResolveTimeoutMs*time.Millisecond)
+	inner.set("other.example.com", 2*ServerResolveTimeoutMs*time.Millisecond)
 	if _, _, err := w.LookupIP("other.example.com", v4); err != nil {
 		t.Fatalf("other domain: %v", err)
 	}
@@ -318,8 +319,8 @@ func TestServerWarmupLookupBounds(t *testing.T) {
 	if _, _, err := w.LookupIP("VPN.example.com.", v4); err != errServerResolveTimeout {
 		t.Fatalf("slow DoH: err %v, want errServerResolveTimeout", err)
 	}
-	if d := time.Since(start); d < serverResolveTimeoutMs*time.Millisecond-50*time.Millisecond || d > serverResolveTimeoutMs*time.Millisecond+500*time.Millisecond {
-		t.Errorf("slow DoH: gave up after %v, want %dms", d, serverResolveTimeoutMs)
+	if d := time.Since(start); d < ServerResolveTimeoutMs*time.Millisecond-50*time.Millisecond || d > ServerResolveTimeoutMs*time.Millisecond+500*time.Millisecond {
+		t.Errorf("slow DoH: gave up after %v, want %dms", d, ServerResolveTimeoutMs)
 	}
 	// Stalled: no waiting, and no second query while the background one runs.
 	start = time.Now()

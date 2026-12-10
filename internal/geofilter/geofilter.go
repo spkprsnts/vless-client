@@ -1,4 +1,6 @@
-package main
+// Package geofilter drops the geosite:/geoip:/ext: entries of a config that name categories the
+// installed geo files lack, before Xray loads it, and reports what it dropped.
+package geofilter
 
 import (
 	"bufio"
@@ -18,12 +20,12 @@ import (
 
 // Xray refuses a whole config when one rule names a geosite/geoip category the installed file
 // lacks, and which file set is installed (runetfreedom, roscomvpn, v2fly, ...) is the user's
-// choice. So before a config is loaded, filterGeoConfig drops the entries that name missing
+// choice. So before a config is loaded, Filter drops the entries that name missing
 // categories, and the rules and DNS servers those entries leave without a match.
 
-// geoCodesFunc returns the category codes in an asset file. A file that doesn't exist is reported
+// CodesFunc returns the category codes in an asset file. A file that doesn't exist is reported
 // with an error wrapping fs.ErrNotExist.
-type geoCodesFunc func(file string) (map[string]bool, error)
+type CodesFunc func(file string) (map[string]bool, error)
 
 // geoCodeCache holds each asset file's codes, read at most once per process.
 var geoCodeCache = struct {
@@ -37,9 +39,9 @@ type geoCodeEntry struct {
 	err   error
 }
 
-// geoFileCodes is the geoCodesFunc of a real run: it finds file where Xray looks for assets and
+// FileCodes is the CodesFunc of a real run: it finds file where Xray looks for assets and
 // reads its codes once.
-func geoFileCodes(file string) (map[string]bool, error) {
+func FileCodes(file string) (map[string]bool, error) {
 	path, err := filesystem.ResolveAsset(file)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -265,19 +267,19 @@ type geoFileStats struct {
 	expectEmptied, hostsGone int
 }
 
-// geoFilterReport is what filterGeoConfig dropped.
-type geoFilterReport struct {
+// Report is what Filter dropped.
+type Report struct {
 	missing map[string]bool // "geo: missing" entries
 	files   map[string]*geoFileStats
 }
 
-// empty reports whether nothing was dropped.
-func (r *geoFilterReport) empty() bool { return len(r.missing) == 0 }
+// Empty reports whether nothing was dropped.
+func (r *Report) Empty() bool { return len(r.missing) == 0 }
 
-// appLine is the one machine-readable line for the app, or "" if nothing was dropped:
+// AppLine is the one machine-readable line for the app, or "" if nothing was dropped:
 // "geo: missing geoip:bar,geosite:foo" (sorted, lower case).
-func (r *geoFilterReport) appLine() string {
-	if r.empty() {
+func (r *Report) AppLine() string {
+	if r.Empty() {
 		return ""
 	}
 	names := make([]string, 0, len(r.missing))
@@ -288,8 +290,8 @@ func (r *geoFilterReport) appLine() string {
 	return "geo: missing " + strings.Join(names, ",")
 }
 
-// warnings are the lines for a human, one per file.
-func (r *geoFilterReport) warnings() []string {
+// Warnings are the lines for a human, one per file.
+func (r *Report) Warnings() []string {
 	files := make([]string, 0, len(r.files))
 	for f := range r.files {
 		files = append(files, f)
@@ -339,10 +341,10 @@ func plural(n int, what string) string {
 	return fmt.Sprintf("%d %ss", n, what)
 }
 
-// geoFilter is one filterGeoConfig pass.
+// geoFilter is one Filter pass.
 type geoFilter struct {
-	codes        geoCodesFunc
-	report       *geoFilterReport
+	codes        CodesFunc
+	report       *Report
 	missingFiles map[string]bool
 }
 
@@ -417,7 +419,7 @@ func (g *geoFilter) filterList(v any, ctx geoContext, hit map[string]bool) (out 
 
 func (g *geoFilter) stats(file string) *geoFileStats { return g.report.files[file] }
 
-// filterGeoConfig drops, in place, the geosite:/geoip:/ext: entries of cfg's routing rules and
+// Filter drops, in place, the geosite:/geoip:/ext: entries of cfg's routing rules and
 // DNS that name a category missing from its file:
 //   - an entry is removed from its list, the rest keep their order;
 //   - a rule whose domain/ip (or source/localIP) list is left empty is removed: Xray ANDs a
@@ -428,10 +430,10 @@ func (g *geoFilter) stats(file string) *geoFileStats { return g.report.files[fil
 //
 // cfg is not touched when nothing is missing. A geo file that doesn't exist at all is an error
 // (nothing is dropped for it), as is one that can't be read.
-func filterGeoConfig(cfg map[string]any, codes geoCodesFunc) (*geoFilterReport, error) {
+func Filter(cfg map[string]any, codes CodesFunc) (*Report, error) {
 	g := &geoFilter{
 		codes:        codes,
-		report:       &geoFilterReport{missing: map[string]bool{}, files: map[string]*geoFileStats{}},
+		report:       &Report{missing: map[string]bool{}, files: map[string]*geoFileStats{}},
 		missingFiles: map[string]bool{},
 	}
 	if err := g.filterRouting(cfg); err != nil {
@@ -466,7 +468,7 @@ func ruleMatcherContext(key string) (geoContext, bool) {
 	return 0, false
 }
 
-func findKey(m map[string]any, name string) (string, bool) {
+func FindKey(m map[string]any, name string) (string, bool) {
 	if _, ok := m[name]; ok {
 		return name, true
 	}
@@ -488,7 +490,7 @@ func sortedKeys(m map[string]any) []string {
 }
 
 func (g *geoFilter) filterRouting(cfg map[string]any) error {
-	rk, ok := findKey(cfg, "routing")
+	rk, ok := FindKey(cfg, "routing")
 	if !ok {
 		return nil
 	}
@@ -496,7 +498,7 @@ func (g *geoFilter) filterRouting(cfg map[string]any) error {
 	if !ok {
 		return nil
 	}
-	key, ok := findKey(routing, "rules")
+	key, ok := FindKey(routing, "rules")
 	if !ok {
 		return nil
 	}
@@ -556,7 +558,7 @@ func (g *geoFilter) filterRouting(cfg map[string]any) error {
 }
 
 func (g *geoFilter) filterDNS(cfg map[string]any) error {
-	dk, ok := findKey(cfg, "dns")
+	dk, ok := FindKey(cfg, "dns")
 	if !ok {
 		return nil
 	}
@@ -564,7 +566,7 @@ func (g *geoFilter) filterDNS(cfg map[string]any) error {
 	if !ok {
 		return nil
 	}
-	if key, ok := findKey(dns, "servers"); ok {
+	if key, ok := FindKey(dns, "servers"); ok {
 		if servers, ok := dns[key].([]any); ok {
 			var kept []any
 			changed := false
@@ -636,7 +638,7 @@ func (g *geoFilter) filterDNS(cfg map[string]any) error {
 			}
 		}
 	}
-	if key, ok := findKey(dns, "hosts"); ok {
+	if key, ok := FindKey(dns, "hosts"); ok {
 		if hosts, ok := dns[key].(map[string]any); ok {
 			for _, k := range sortedKeys(hosts) {
 				hit := map[string]bool{}
@@ -656,20 +658,20 @@ func (g *geoFilter) filterDNS(cfg map[string]any) error {
 	return nil
 }
 
-// applyGeoFilter runs filterGeoConfig on a serialized config. With nothing dropped it returns
+// Apply runs Filter on a serialized config. With nothing dropped it returns
 // jsonConfig itself, unchanged.
-func applyGeoFilter(jsonConfig []byte, codes geoCodesFunc) ([]byte, *geoFilterReport, error) {
+func Apply(jsonConfig []byte, codes CodesFunc) ([]byte, *Report, error) {
 	dec := json.NewDecoder(bytes.NewReader(jsonConfig))
 	dec.UseNumber()
 	var cfg map[string]any
 	if err := dec.Decode(&cfg); err != nil {
 		return nil, nil, err
 	}
-	report, err := filterGeoConfig(cfg, codes)
+	report, err := Filter(cfg, codes)
 	if err != nil {
 		return nil, nil, err
 	}
-	if report.empty() {
+	if report.Empty() {
 		return jsonConfig, report, nil
 	}
 	out, err := json.Marshal(cfg)

@@ -38,6 +38,11 @@ cd vless-client
 go build -o vless-client .
 ```
 
+The code: `main.go` (flags, YAML config, startup) and packages under `internal/`: `xrayconf` builds the
+Xray configs (links, WireGuard, SOCKS5, routing, `-xray-json`, DPI route, `-server-resolve-doh`),
+`geofilter` drops missing geo categories, `linktest` is `-test-links`/`-test-configs`, `stats` is the
+stats socket, `testutil` holds shared test helpers. `go test ./...` runs every package's tests.
+
 ## Usage
 
 ### VLESS — single route

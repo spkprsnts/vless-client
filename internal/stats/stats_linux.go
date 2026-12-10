@@ -1,6 +1,6 @@
 //go:build linux
 
-package main
+package stats
 
 import (
 	"context"
@@ -19,13 +19,13 @@ import (
 	"github.com/xtls/xray-core/features/stats"
 )
 
-// startStatsSocket listens on an abstract Unix domain socket.
+// Start listens on an abstract Unix domain socket.
 // Only processes with the same UID (i.e. the owning app) are allowed to connect.
 // Commands (sent as a single line): stats | status | check [n]
 // Each command returns a compact JSON line, then the connection is closed.
 // outboundTags are the outbounds "stats" sums up; "check" works only when dualRoute is set
 // (a -xray-json config may bring a burstObservatory of its own, which is not ours to drive).
-func startStatsSocket(name string, server *core.Instance, outboundTags []string, dualRoute bool) {
+func Start(name string, server *core.Instance, outboundTags []string, dualRoute bool) {
 	if name == "" {
 		return
 	}

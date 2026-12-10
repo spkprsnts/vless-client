@@ -1,4 +1,4 @@
-package main
+package linktest
 
 import (
 	"bufio"
@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
@@ -18,26 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/infra/conf/serial"
+	"vless-client/internal/testutil"
+	"vless-client/internal/xrayconf"
 )
-
-// measurableDelay is a server delay for tests that need a non-zero measured time: well above the
-// monotonic clock's step (about 0.5ms on Windows), within which a local request can measure as 0.
-const measurableDelay = 2 * time.Millisecond
-
-// delayServer answers request n (from 1) after delays[n-1] (the last delay for later ones).
-func delayServer(t *testing.T, delays ...time.Duration) (*httptest.Server, *atomic.Int32) {
-	t.Helper()
-	var n atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		i := int(n.Add(1)) - 1
-		time.Sleep(delays[min(i, len(delays)-1)])
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	t.Cleanup(srv.Close)
-	return srv, &n
-}
 
 // directDialer connects straight to srv; fail(n) may make dial n (from 1) fail.
 func directDialer(srv *httptest.Server, dials *atomic.Int32, fail func(n int) error) requestDialer {
@@ -57,7 +39,7 @@ func directDialer(srv *httptest.Server, dials *atomic.Int32, fail func(n int) er
 }
 
 func TestMeasureDelayWarmUpAndMinimum(t *testing.T) {
-	srv, reqs := delayServer(t, 300*time.Millisecond, 60*time.Millisecond, 20*time.Millisecond)
+	srv, reqs := testutil.DelayServer(t, 300*time.Millisecond, 60*time.Millisecond, 20*time.Millisecond)
 	var dials atomic.Int32
 	d, err := measureDelay(context.Background(), directDialer(srv, &dials, nil), srv.URL, 2*time.Second, 2)
 	if err != nil {
@@ -72,7 +54,7 @@ func TestMeasureDelayWarmUpAndMinimum(t *testing.T) {
 }
 
 func TestMeasureDelayWarmUpFails(t *testing.T) {
-	srv, reqs := delayServer(t, 0)
+	srv, reqs := testutil.DelayServer(t, 0)
 	var dials atomic.Int32
 	_, err := measureDelay(context.Background(), directDialer(srv, &dials, func(int) error {
 		return errors.New("connection refused")
@@ -86,7 +68,7 @@ func TestMeasureDelayWarmUpFails(t *testing.T) {
 }
 
 func TestMeasureDelayRoundsFail(t *testing.T) {
-	srv, _ := delayServer(t, measurableDelay)
+	srv, _ := testutil.DelayServer(t, testutil.MeasurableDelay)
 	var dials atomic.Int32
 	_, err := measureDelay(context.Background(), directDialer(srv, &dials, func(n int) error {
 		if n > 1 {
@@ -113,12 +95,12 @@ func TestMeasureDelayRoundsFail(t *testing.T) {
 
 func TestMeasureDelayTimeoutPerRequest(t *testing.T) {
 	// Each request takes 150ms: under the 400ms timeout each, though all three take longer.
-	srv, _ := delayServer(t, 150*time.Millisecond)
+	srv, _ := testutil.DelayServer(t, 150*time.Millisecond)
 	var dials atomic.Int32
 	if _, err := measureDelay(context.Background(), directDialer(srv, &dials, nil), srv.URL, 400*time.Millisecond, 2); err != nil {
 		t.Errorf("error = %v, want the timeout applied per request", err)
 	}
-	slow, _ := delayServer(t, time.Second)
+	slow, _ := testutil.DelayServer(t, time.Second)
 	if _, err := measureDelay(context.Background(), directDialer(slow, &dials, nil), slow.URL, 100*time.Millisecond, 2); err == nil || err.Error() != "timeout" {
 		t.Errorf("error = %v, want timeout", err)
 	}
@@ -137,20 +119,6 @@ func TestMeasureDelayProxyError(t *testing.T) {
 	}
 	if _, err := measureDelay(context.Background(), newDialer, "http://example.com/", time.Second, 2); err == nil || err.Error() != "connection refused" {
 		t.Errorf("error = %v, want connection refused", err)
-	}
-}
-
-func TestValidateTestFlagsRounds(t *testing.T) {
-	const u = "http://connectivitycheck.gstatic.com/generate_204"
-	for _, r := range []int{0, 6, -1} {
-		if err := validateTestFlags(u, 5, 8, r); err == nil || !strings.Contains(err.Error(), "-test-rounds") {
-			t.Errorf("rounds %d: error = %v", r, err)
-		}
-	}
-	for _, r := range []int{1, 2, 5} {
-		if err := validateTestFlags(u, 5, 8, r); err != nil {
-			t.Errorf("rounds %d: %v", r, err)
-		}
 	}
 }
 
@@ -248,27 +216,27 @@ func TestSelectTestCandidates(t *testing.T) {
 	}
 
 	// The Remnawave-style config: its balancer picks both proxies.
-	got, _ = candidateTags(t, remnawaveConfig())
+	got, _ = candidateTags(t, testutil.RemnawaveConfig())
 	if !reflect.DeepEqual(got, []string{"proxy", "proxy-nl"}) {
 		t.Errorf("remnawave candidates = %v", got)
 	}
 }
 
 func TestConfigTestRecord(t *testing.T) {
-	rec := configTestRecord(3, remnawaveConfig(), linkTestOptions{})
+	rec := configTestRecord(3, testutil.RemnawaveConfig(), Options{})
 	if rec.index != 3 || len(rec.jobs) != 2 || rec.primary != 0 || rec.err != nil {
 		t.Errorf("record = index %d, %d jobs, primary %d, err %v", rec.index, len(rec.jobs), rec.primary, rec.err)
 	}
 	// The old rule's choice isn't a candidate: the first candidate's error is reported.
 	cfg := candidateConfig([]any{map[string]any{"balancerTag": "b"}}, map[string]any{"tag": "b", "selector": []any{"proxy-2", "nl"}})
-	if rec := configTestRecord(0, cfg, linkTestOptions{}); len(rec.jobs) != 2 || rec.primary != 0 {
+	if rec := configTestRecord(0, cfg, Options{}); len(rec.jobs) != 2 || rec.primary != 0 {
 		t.Errorf("record = %d jobs, primary %d", len(rec.jobs), rec.primary)
 	}
 	cfg = candidateConfig([]any{map[string]any{"balancerTag": "b"}}, map[string]any{"tag": "b", "selector": []any{"nl", "proxy"}})
-	if rec := configTestRecord(0, cfg, linkTestOptions{}); len(rec.jobs) != 3 || rec.primary != 0 {
+	if rec := configTestRecord(0, cfg, Options{}); len(rec.jobs) != 3 || rec.primary != 0 {
 		t.Errorf("record = %d jobs, primary %d; want proxy-1 (first in config order) as primary", len(rec.jobs), rec.primary)
 	}
-	if rec := configTestRecord(1, "x", linkTestOptions{}); rec.err == nil || len(rec.jobs) != 0 {
+	if rec := configTestRecord(1, "x", Options{}); rec.err == nil || len(rec.jobs) != 0 {
 		t.Errorf("non-object config: %v", rec.err)
 	}
 }
@@ -373,11 +341,11 @@ func TestRunTestJobsCanceled(t *testing.T) {
 }
 
 func TestNeedsOwnDialer(t *testing.T) {
-	cfg, err := parseProxyLink("vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?security=tls&type=tcp&encryption=none")
+	cfg, err := xrayconf.ParseProxyLink("vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?security=tls&type=tcp&encryption=none")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if needsOwnDialer(map[string]any{"outbounds": []any{buildOutbound(cfg, "proxy", 0)}}) {
+	if needsOwnDialer(map[string]any{"outbounds": []any{xrayconf.BuildOutbound(cfg, "proxy", 0)}}) {
 		t.Error("a link's outbound needs no process-wide dialer state")
 	}
 	cases := map[string]struct {
@@ -396,39 +364,11 @@ func TestNeedsOwnDialer(t *testing.T) {
 	}
 }
 
-// startVLESSServer runs an Xray VLESS server (no TLS) on a free local port and returns its port.
-func startVLESSServer(t *testing.T, uuid string) int {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	ln.Close()
-	raw := fmt.Sprintf(`{"log":{"loglevel":"none"},
-		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"vless","settings":{"clients":[{"id":%q}],"decryption":"none"}}],
-		"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow"}]}}]}`, port, uuid)
-	config, err := serial.LoadJSONConfig(strings.NewReader(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
-	config.App = withoutLogApp(config.App)
-	server, err := core.New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := server.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { server.Close() })
-	return port
-}
-
 func TestMeasureThroughXray(t *testing.T) {
 	const uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
-	port := startVLESSServer(t, uuid)
-	target, reqs := delayServer(t, measurableDelay)
-	opts := linkTestOptions{url: target.URL, timeout: 3 * time.Second, dns: []string{"localhost"}, rounds: 2}
+	port := testutil.StartVLESSServer(t, uuid)
+	target, reqs := testutil.DelayServer(t, testutil.MeasurableDelay)
+	opts := Options{URL: target.URL, Timeout: 3 * time.Second, DNS: []string{"localhost"}, Rounds: 2}
 
 	link := fmt.Sprintf("vless://%s@127.0.0.1:%d?security=none&type=tcp&encryption=none", uuid, port)
 	d, err := testLink(context.Background(), link, opts)
@@ -479,7 +419,7 @@ func TestMeasureThroughXray(t *testing.T) {
 	}
 	input, _ := json.Marshal(configs)
 	out := captureStdout(t, func() {
-		if err := runConfigTests(context.Background(), strings.NewReader(string(input)), 8, opts, false); err != nil {
+		if err := RunConfigs(context.Background(), strings.NewReader(string(input)), 8, opts, false); err != nil {
 			t.Error(err)
 		}
 	})
@@ -504,13 +444,13 @@ func TestMeasureThroughXray(t *testing.T) {
 // manager, which dialerProxy looks its next hop up in).
 func TestChainCheckIsolated(t *testing.T) {
 	const uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
-	port := startVLESSServer(t, uuid)
-	slow, _ := delayServer(t, 200*time.Millisecond)
-	fast, _ := delayServer(t, 0)
+	port := testutil.StartVLESSServer(t, uuid)
+	slow, _ := testutil.DelayServer(t, 200*time.Millisecond)
+	fast, _ := testutil.DelayServer(t, 0)
 	// One timed round: its connection is dialed after the other instances below appear.
-	base := linkTestOptions{timeout: 2 * time.Second, rounds: 1}
+	base := Options{Timeout: 2 * time.Second, Rounds: 1}
 	slowOpts, fastOpts := base, base
-	slowOpts.url, fastOpts.url = slow.URL, fast.URL
+	slowOpts.URL, fastOpts.URL = slow.URL, fast.URL
 
 	vless := func(hop string) map[string]any {
 		ob := map[string]any{"tag": "proxy", "protocol": "vless", "settings": map[string]any{

@@ -1,10 +1,8 @@
-package main
+package xrayconf
 
 import (
 	"bytes"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -17,9 +15,12 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	routingsession "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/infra/conf/serial"
+
+	"vless-client/internal/geofilter"
+	"vless-client/internal/testutil"
 )
 
-func mustRouting(t *testing.T, src string) *routingConfig {
+func mustRouting(t *testing.T, src string) *RoutingConfig {
 	t.Helper()
 	c, err := parseRoutingConfig([]byte(src))
 	if err != nil {
@@ -44,7 +45,7 @@ const exampleRouting = `{
 
 func TestParseRoutingExample(t *testing.T) {
 	c := mustRouting(t, exampleRouting)
-	if c.defaultDirect {
+	if c.DefaultDirect {
 		t.Error("default is direct")
 	}
 	want := []routeRule{
@@ -55,8 +56,8 @@ func TestParseRoutingExample(t *testing.T) {
 			ip:     []string{"geoip:ru", "geoip:private", "10.0.0.0/8", "1.2.3.4"}},
 		{num: 4, action: "dpi"},
 	}
-	if !reflect.DeepEqual(c.rules, want) {
-		t.Errorf("rules = %+v\nwant    %+v", c.rules, want)
+	if !reflect.DeepEqual(c.Rules, want) {
+		t.Errorf("rules = %+v\nwant    %+v", c.Rules, want)
 	}
 }
 
@@ -69,7 +70,7 @@ func TestParseRoutingFields(t *testing.T) {
 		{"action": "direct", "domain": ["ext:my.dat:ru", "dotless:", "example.com"], "ip": ["geoip:!ru", "2001:db8::/32", "::1", "ext:my.dat:x"], "port": null, "network": ""},
 		{"action": "dpi", "domain": [], "ip": null}
 	]}`)
-	if !c.defaultDirect {
+	if !c.DefaultDirect {
 		t.Error(`"Direct" not read as direct`)
 	}
 	want := []routeRule{
@@ -78,14 +79,14 @@ func TestParseRoutingFields(t *testing.T) {
 		{num: 5, action: "direct", domain: []string{"ext:my.dat:ru", "dotless:", "example.com"}, ip: []string{"geoip:!ru", "2001:db8::/32", "::1", "ext:my.dat:x"}},
 		{num: 6, action: "dpi"},
 	}
-	if !reflect.DeepEqual(c.rules, want) {
-		t.Errorf("rules = %+v\nwant    %+v", c.rules, want)
+	if !reflect.DeepEqual(c.Rules, want) {
+		t.Errorf("rules = %+v\nwant    %+v", c.Rules, want)
 	}
 
 	// No "default", no "rules", or empty ones.
 	for _, src := range []string{`{}`, `{"rules": []}`, `{"default": "proxy", "rules": null}`} {
 		c := mustRouting(t, src)
-		if c.defaultDirect || len(c.rules) != 0 {
+		if c.DefaultDirect || len(c.Rules) != 0 {
 			t.Errorf("%s: %+v", src, c)
 		}
 	}
@@ -164,7 +165,7 @@ func viewRules(t *testing.T, rules []any) []ruleView {
 	json.Unmarshal(raw, &list)
 	strs := func(v any) []string {
 		var out []string
-		for _, s := range asList(v) {
+		for _, s := range AsList(v) {
 			out = append(out, s.(string))
 		}
 		return out
@@ -290,7 +291,7 @@ func TestBuildRoutingDPI(t *testing.T) {
 		{"action": "dpi", "ip": ["5.6.7.8"], "port": "400-500", "network": "tcp,udp", "protocol": ["quic"]}
 	]}`)
 	b := buildRoutingFile(c, defaultGeoTags, toProxy, "127.0.0.1:1082")
-	defaultDomains, _ := parseRouteSpec(defaultRouteDPI)
+	defaultDomains, _ := ParseRouteSpec(DefaultRouteDPI)
 	want := []ruleView{
 		{Out: "block-out", Tag: "dpi-route-1-quic", Domain: []string{"domain:youtube.com"}, Port: "443", Network: "udp"},
 		{Out: "block-out", Tag: "dpi-route-1-ip-quic", IP: []string{"1.2.3.0/24"}, Port: "443", Network: "udp"},
@@ -323,7 +324,7 @@ func TestBuildRoutingDPI(t *testing.T) {
 			t.Errorf("ruleTag %q not recognised by isDPIRuleTag", r.Tag)
 		}
 	}
-	if got := routingDPILabel(c); got != `-routing rule 1, rule 3: YouTube, Discord (built-in list), rule 4, rule 5, rule 6` {
+	if got := RoutingDPILabel(c); got != `-routing rule 1, rule 3: YouTube, Discord (built-in list), rule 4, rule 5, rule 6` {
 		t.Errorf("label = %q", got)
 	}
 
@@ -332,7 +333,7 @@ func TestBuildRoutingDPI(t *testing.T) {
 	if got := viewRules(t, b.rules); !reflect.DeepEqual(got, []ruleView{{Out: "bypass-out", Domain: []string{"geosite:ru"}}}) {
 		t.Errorf("without -dpi-socks: %+v", got)
 	}
-	if routingDPILabel(mustRouting(t, `{"rules": [{"action": "dpi", "enabled": false}]}`)) != "" {
+	if RoutingDPILabel(mustRouting(t, `{"rules": [{"action": "dpi", "enabled": false}]}`)) != "" {
 		t.Error("label for a disabled dpi rule")
 	}
 }
@@ -360,20 +361,20 @@ var (
 type routingMode struct {
 	name  string
 	dual  bool // the tunnel's traffic goes to the balancer
-	build func(t *testing.T, route routeSpec) []byte
+	build func(t *testing.T, route RouteSpec) []byte
 }
 
 func routingModes() []routingMode {
 	link := func(t *testing.T) *ProxyConfig {
-		cfg, err := parseProxyLink("vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?security=tls&type=tcp&encryption=none&sni=example.com")
+		cfg, err := ParseProxyLink("vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?security=tls&type=tcp&encryption=none&sni=example.com")
 		if err != nil {
 			t.Fatal(err)
 		}
 		return cfg
 	}
-	xray := func(t *testing.T, cfgs []*ProxyConfig, localSocks5 string, chain, chainDual bool, route routeSpec) []byte {
+	xray := func(t *testing.T, cfgs []*ProxyConfig, localSocks5 string, chain, chainDual bool, route RouteSpec) []byte {
 		t.Helper()
-		raw, err := buildXrayConfig(cfgs, localSocks5, "", "", "127.0.0.1:1080", "127.0.0.1:1088", []string{"8.8.8.8"}, "", false, 30, 0, "", "",
+		raw, err := BuildXrayConfig(cfgs, localSocks5, "", "", "127.0.0.1:1080", "127.0.0.1:1088", []string{"8.8.8.8"}, "", false, 30, 0, "", "",
 			route, "http://x/", false, chain, chainDual, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -381,30 +382,30 @@ func routingModes() []routingMode {
 		return raw
 	}
 	return []routingMode{
-		{"link", false, func(t *testing.T, r routeSpec) []byte { return xray(t, []*ProxyConfig{link(t)}, "", false, false, r) }},
-		{"link+direct-address", true, func(t *testing.T, r routeSpec) []byte {
+		{"link", false, func(t *testing.T, r RouteSpec) []byte { return xray(t, []*ProxyConfig{link(t)}, "", false, false, r) }},
+		{"link+direct-address", true, func(t *testing.T, r RouteSpec) []byte {
 			direct := link(t)
 			direct.Address = "203.0.113.9"
 			return xray(t, []*ProxyConfig{link(t), direct}, "", false, false, r)
 		}},
-		{"link+local-socks5+direct-address", true, func(t *testing.T, r routeSpec) []byte {
+		{"link+local-socks5+direct-address", true, func(t *testing.T, r RouteSpec) []byte {
 			return xray(t, []*ProxyConfig{link(t)}, "127.0.0.1:1081", false, false, r)
 		}},
-		{"socks5-chain", false, func(t *testing.T, r routeSpec) []byte {
+		{"socks5-chain", false, func(t *testing.T, r RouteSpec) []byte {
 			return xray(t, []*ProxyConfig{link(t)}, "127.0.0.1:1081", true, false, r)
 		}},
-		{"socks5-chain+direct-address", true, func(t *testing.T, r routeSpec) []byte {
+		{"socks5-chain+direct-address", true, func(t *testing.T, r RouteSpec) []byte {
 			return xray(t, []*ProxyConfig{link(t)}, "127.0.0.1:1081", true, true, r)
 		}},
-		{"local-socks5", false, func(t *testing.T, r routeSpec) []byte {
-			raw, err := buildSocks5XrayConfig("127.0.0.1:1081", "", "", "127.0.0.1:1080", "", []string{"8.8.8.8"}, "", false, "", "", r, false)
+		{"local-socks5", false, func(t *testing.T, r RouteSpec) []byte {
+			raw, err := BuildSocks5XrayConfig("127.0.0.1:1081", "", "", "127.0.0.1:1080", "", []string{"8.8.8.8"}, "", false, "", "", r, false)
 			if err != nil {
 				t.Fatal(err)
 			}
 			return raw
 		}},
-		{"wg", false, func(t *testing.T, r routeSpec) []byte {
-			raw, err := buildWireGuardXrayConfig(testWGIface, testWGPeer, "127.0.0.1:1080", "", []string{"8.8.8.8"}, "", false, "", "", r, false, nil)
+		{"wg", false, func(t *testing.T, r RouteSpec) []byte {
+			raw, err := BuildWireGuardXrayConfig(testWGIface, testWGPeer, "127.0.0.1:1080", "", []string{"8.8.8.8"}, "", false, "", "", r, false, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -416,7 +417,7 @@ func routingModes() []routingMode {
 // loadInXray runs jsonConfig through the geo filter and loads it the way main does (no Start).
 func loadInXray(t *testing.T, jsonConfig []byte) (*core.Config, *core.Instance, []byte) {
 	t.Helper()
-	filtered, _, err := applyGeoFilter(jsonConfig, geoFileCodes)
+	filtered, _, err := geofilter.Apply(jsonConfig, geofilter.FileCodes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -451,12 +452,12 @@ const allActionsRouting = `{"default": %q, "rules": [
 ]}`
 
 func TestRoutingEveryModeLoads(t *testing.T) {
-	setupGeo(t)
+	testutil.SetupGeo(t)
 	for _, mode := range routingModes() {
 		for _, def := range []string{"proxy", "direct"} {
 			name := mode.name + "/default-" + def
 			rc := mustRouting(t, strings.Replace(allActionsRouting, "%q", `"`+def+`"`, 1))
-			raw := mode.build(t, routeSpec{dpiSocks: "127.0.0.1:1082", file: rc})
+			raw := mode.build(t, RouteSpec{DPISocks: "127.0.0.1:1082", File: rc})
 			config, _, filtered := loadInXray(t, raw)
 			c := decodeConfig(t, filtered)
 			routing := c["routing"].(map[string]any)
@@ -547,13 +548,13 @@ func dnsAppConfig(t *testing.T, config *core.Config) *xdns.Config {
 
 func TestRoutingEmptyMatchesNoRouting(t *testing.T) {
 	for _, mode := range routingModes() {
-		without := mode.build(t, routeSpec{})
-		with := mode.build(t, routeSpec{file: mustRouting(t, `{"default": "proxy", "rules": []}`)})
+		without := mode.build(t, RouteSpec{})
+		with := mode.build(t, RouteSpec{File: mustRouting(t, `{"default": "proxy", "rules": []}`)})
 		if !bytes.Equal(without, with) {
 			t.Errorf("%s: empty -routing differs from none:\n%s\n---\n%s", mode.name, without, with)
 		}
 		// So do rules that are all disabled, and dpi rules without -dpi-socks.
-		with = mode.build(t, routeSpec{file: mustRouting(t, `{"rules": [{"action": "block", "port": "1", "enabled": false}, {"action": "dpi"}]}`)})
+		with = mode.build(t, RouteSpec{File: mustRouting(t, `{"rules": [{"action": "block", "port": "1", "enabled": false}, {"action": "dpi"}]}`)})
 		if !bytes.Equal(without, with) {
 			t.Errorf("%s: disabled/skipped rules change the config", mode.name)
 		}
@@ -577,7 +578,7 @@ func pickRoute(t *testing.T, r routing.Router, inbound string, network xnet.Netw
 // TestRoutingXrayRouter checks the AND/OR semantics and the protocol conditions against Xray's own
 // router, with the protocol names its sniffers report (http1, tls, quic, bittorrent).
 func TestRoutingXrayRouter(t *testing.T) {
-	setupGeo(t)
+	testutil.SetupGeo(t)
 	rc := mustRouting(t, `{"rules": [
 		{"action": "block", "network": "udp", "port": "443"},
 		{"action": "direct", "protocol": ["bittorrent"]},
@@ -585,7 +586,7 @@ func TestRoutingXrayRouter(t *testing.T) {
 		{"action": "direct", "domain": ["domain:example.ru"], "ip": ["10.0.0.0/8"], "network": "tcp"},
 		{"action": "direct", "protocol": ["quic", "tls"], "port": "9443"}
 	]}`)
-	_, server, _ := loadInXray(t, routingModes()[0].build(t, routeSpec{file: rc}))
+	_, server, _ := loadInXray(t, routingModes()[0].build(t, RouteSpec{File: rc}))
 	r := server.GetFeature(routing.RouterType()).(routing.Router)
 	tcp, udp := xnet.Network_TCP, xnet.Network_UDP
 	for _, tc := range []struct {
@@ -620,13 +621,13 @@ func TestRoutingXrayRouter(t *testing.T) {
 // through the tunnel; with "default": "direct" the final rule is bypass-out, so dns.tag and the
 // pin rule keep them in the tunnel.
 func TestRoutingDNSDefaultDirect(t *testing.T) {
-	setupGeo(t)
+	testutil.SetupGeo(t)
 	rc := mustRouting(t, `{"default": "direct", "rules": [{"action": "direct", "port": "53"}, {"action": "proxy", "domain": ["domain:google.com"]}]}`)
 	for _, mode := range routingModes() {
 		if mode.dual {
 			continue // the balancer picks among its outbounds, checked in TestRoutingEveryModeLoads
 		}
-		config, server, _ := loadInXray(t, mode.build(t, routeSpec{file: rc}))
+		config, server, _ := loadInXray(t, mode.build(t, RouteSpec{File: rc}))
 		r := server.GetFeature(routing.RouterType()).(routing.Router)
 		if got := pickRoute(t, r, routingDNSTag, xnet.Network_UDP, "8.8.8.8", 53, ""); got != "proxy" {
 			t.Errorf("%s: DNS module query goes to %s, want proxy", mode.name, got)
@@ -651,7 +652,7 @@ func TestRoutingDNSDefaultDirect(t *testing.T) {
 	}
 
 	// Without -routing, an untagged query reaches the final rule: the tunnel.
-	_, server, _ := loadInXray(t, routingModes()[0].build(t, routeSpec{}))
+	_, server, _ := loadInXray(t, routingModes()[0].build(t, RouteSpec{}))
 	r := server.GetFeature(routing.RouterType()).(routing.Router)
 	if got := pickRoute(t, r, "xray.system.00000000-0000-0000-0000-000000000000", xnet.Network_UDP, "8.8.8.8", 53, ""); got != "proxy" {
 		t.Errorf("without -routing: DNS module query goes to %s", got)
@@ -659,7 +660,7 @@ func TestRoutingDNSDefaultDirect(t *testing.T) {
 }
 
 func TestRoutingGeoFilterRemovesEmptiedRules(t *testing.T) {
-	setupGeo(t) // geosite: RU, CATEGORY-ADS-ALL; geoip: RU, PRIVATE
+	testutil.SetupGeo(t) // geosite: RU, CATEGORY-ADS-ALL; geoip: RU, PRIVATE
 	rc := mustRouting(t, `{"rules": [
 		{"name": "only missing", "action": "block", "domain": ["geosite:missing"], "port": "443"},
 		{"action": "block", "domain": ["geosite:missing"], "ip": ["geoip:ru"], "port": "443"},
@@ -667,12 +668,12 @@ func TestRoutingGeoFilterRemovesEmptiedRules(t *testing.T) {
 		{"action": "dpi", "domain": ["geosite:missing"], "ip": ["geoip:private"]},
 		{"action": "proxy", "port": "22"}
 	]}`)
-	raw := routingModes()[0].build(t, routeSpec{dpiSocks: "127.0.0.1:1082", file: rc})
-	filtered, report, err := applyGeoFilter(raw, geoFileCodes)
+	raw := routingModes()[0].build(t, RouteSpec{DPISocks: "127.0.0.1:1082", File: rc})
+	filtered, report, err := geofilter.Apply(raw, geofilter.FileCodes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := report.appLine(), "geo: missing geoip:nope,geosite:missing"; got != want {
+	if got, want := report.AppLine(), "geo: missing geoip:nope,geosite:missing"; got != want {
 		t.Errorf("app line %q, want %q", got, want)
 	}
 	rules := viewRules(t, decodeConfig(t, filtered)["routing"].(map[string]any)["rules"].([]any))
@@ -694,7 +695,7 @@ func TestRoutingGeoFilterRemovesEmptiedRules(t *testing.T) {
 			t.Errorf("a block rule matching by port alone is left: %+v", r)
 		}
 	}
-	for _, w := range report.warnings() {
+	for _, w := range report.Warnings() {
 		if !strings.HasPrefix(w, "geo: ") {
 			t.Errorf("warning %q", w)
 		}
@@ -704,75 +705,10 @@ func TestRoutingGeoFilterRemovesEmptiedRules(t *testing.T) {
 	}
 }
 
-func TestLoadRoutingFlag(t *testing.T) {
-	dir := t.TempDir()
-	good := filepath.Join(dir, "routing.json")
-	os.WriteFile(good, []byte(exampleRouting), 0o644)
-	bad := filepath.Join(dir, "bad.json")
-	os.WriteFile(bad, []byte(`{"rules": [{"name": "X", "action": "block"}]}`), 0o644)
-
-	if c, notes, err := loadRoutingFlag("", false, "geosite:ru", "", ""); c != nil || notes != nil || err != nil {
-		t.Errorf("without -routing: %v %v %v", c, notes, err)
-	}
-	c, notes, err := loadRoutingFlag(good, false, "", "", "")
-	if err != nil || c == nil || len(c.rules) != 4 {
-		t.Fatalf("good file: %v %v", c, err)
-	}
-	if len(notes) != 1 || !strings.Contains(notes[0], "4 rules") {
-		t.Errorf("notes %v", notes)
-	}
-	for _, flags := range [][3]string{{"geosite:ru", "", ""}, {"", "x.com", ""}, {"", "", "domain:youtube.com"}} {
-		_, _, err := loadRoutingFlag(good, false, flags[0], flags[1], flags[2])
-		if err == nil || !strings.Contains(err.Error(), "-routing replaces -route-direct/-route-block/-route-dpi") {
-			t.Errorf("%v: %v", flags, err)
-		}
-	}
-	// The same with -xray-json.
-	if _, _, err := loadRoutingFlag(good, true, "", "", "x"); err == nil {
-		t.Error("-route-dpi with -routing and -xray-json: no error")
-	}
-	// -xray-json ignores it without reading the file.
-	c, notes, err = loadRoutingFlag(filepath.Join(dir, "missing.json"), true, "", "", "")
-	if err != nil || c != nil || len(notes) != 1 || !strings.Contains(notes[0], "-routing is ignored with -xray-json") {
-		t.Errorf("-xray-json: %v %v %v", c, notes, err)
-	}
-	if _, _, err := loadRoutingFlag(bad, false, "", "", ""); err == nil || !strings.Contains(err.Error(), bad) || !strings.Contains(err.Error(), `rule 1 ("X")`) {
-		t.Errorf("bad file: %v", err)
-	}
-	if _, _, err := loadRoutingFlag(filepath.Join(dir, "missing.json"), false, "", "", ""); err == nil {
-		t.Error("missing file: no error")
-	}
-
-	// From YAML: "routing:" is read, and -route-* from the file conflicts the same way.
-	yml := filepath.Join(dir, "config.yaml")
-	os.WriteFile(yml, []byte("routing: "+good+"\nroute_direct: geosite:ru\n"), 0o644)
-	fc, err := loadFileConfig(yml, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var s [25]string
-	var n [6]int
-	var b [3]bool
-	var xrayJSON, noise, doh, ip, routingPath string
-	applyFileConfig(fc, map[string]bool{},
-		&s[0], &s[1], &s[2], &s[3], &s[4], &s[5], &s[6], &s[7], &s[8], &s[9], &s[10], &s[11], &s[12], &s[13], &s[14], &s[15], &s[16], &s[17], &s[18], &s[19], &s[20], &s[21], &s[22], &s[23], &s[24],
-		&n[0], &n[1], &n[2], &n[3], &n[4], &n[5], &b[0], &b[1], &b[2], &xrayJSON, &noise, &doh, &ip, &routingPath)
-	if routingPath != good {
-		t.Fatalf("routing from YAML = %q", routingPath)
-	}
-	routeDirect := s[18] // the 19th string flag: route-direct
-	if routeDirect != "geosite:ru" {
-		t.Fatalf("route_direct from YAML = %q", routeDirect)
-	}
-	if _, _, err := loadRoutingFlag(routingPath, false, routeDirect, "", ""); err == nil {
-		t.Error("YAML routing + route_direct: no error")
-	}
-}
-
 // The DPI switch still handles the -route-dpi rules (fixed tags under the same prefix).
 func TestRouteDPIFlagSwitchEveryMode(t *testing.T) {
 	for _, mode := range routingModes() {
-		raw := mode.build(t, routeSpec{dpiSocks: "127.0.0.1:1082", dpi: "domain:youtube.com,1.2.3.4"})
+		raw := mode.build(t, RouteSpec{DPISocks: "127.0.0.1:1082", DPI: "domain:youtube.com,1.2.3.4"})
 		on, off := loadAndSwitchDPI(t, raw)
 		var tags []string
 		for _, r := range on.Rule {

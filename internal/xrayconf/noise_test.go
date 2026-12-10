@@ -1,4 +1,4 @@
-package main
+package xrayconf
 
 import (
 	"bytes"
@@ -15,11 +15,13 @@ import (
 	"github.com/xtls/xray-core/infra/conf"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	"github.com/xtls/xray-core/transport/internet"
+
+	"vless-client/internal/testutil"
 )
 
 func mustNoise(t *testing.T, v string) map[string]any {
 	t.Helper()
-	m, err := parseNoise(v)
+	m, err := ParseNoise(v)
 	if err != nil || m == nil {
 		t.Fatalf("parseNoise(%s) = %v, %v", v, m, err)
 	}
@@ -27,7 +29,7 @@ func mustNoise(t *testing.T, v string) map[string]any {
 }
 
 func TestParseNoise(t *testing.T) {
-	if m, err := parseNoise(" "); m != nil || err != nil {
+	if m, err := ParseNoise(" "); m != nil || err != nil {
 		t.Errorf("empty: %v, %v; want off", m, err)
 	}
 	valid := []string{
@@ -38,14 +40,14 @@ func TestParseNoise(t *testing.T) {
 	}
 	for _, v := range valid {
 		m := mustNoise(t, v)
-		if m["type"] != "noise" || dig(m, "settings", "noise") == nil {
+		if m["type"] != "noise" || testutil.Dig(m, "settings", "noise") == nil {
 			t.Errorf("%s: mask = %v", v, m)
 		}
 	}
 	// Freedom's old {"type":"rand","packet":<range>} becomes finalmask's {"rand":<range>}.
 	m := mustNoise(t, `[{"type":"rand","packet":"10-20","delay":"10-16"},{"type":"RAND","rand":"5"}]`)
 	want := []any{map[string]any{"rand": "10-20", "delay": "10-16"}, map[string]any{"rand": "5"}}
-	if got := dig(m, "settings", "noise"); !reflect.DeepEqual(got, want) {
+	if got := testutil.Dig(m, "settings", "noise"); !reflect.DeepEqual(got, want) {
 		t.Errorf("rand items = %v, want %v", got, want)
 	}
 
@@ -62,7 +64,7 @@ func TestParseNoise(t *testing.T) {
 		"badDelay":    `[{"rand":"10","delay":"a-b"}]`,
 	}
 	for name, v := range invalid {
-		if m, err := parseNoise(v); err == nil || !strings.Contains(err.Error(), "-noise") {
+		if m, err := ParseNoise(v); err == nil || !strings.Contains(err.Error(), "-noise") {
 			t.Errorf("%s: %v, %v; want an error naming -noise", name, m, err)
 		}
 	}
@@ -72,17 +74,17 @@ func TestParseNoise(t *testing.T) {
 // loads it, and returns its finalmask "udp" list and the warnings.
 func noiseOutbound(t *testing.T, link string, noise map[string]any) ([]any, []string) {
 	t.Helper()
-	cfg, err := parseProxyLink(link)
+	cfg, err := ParseProxyLink(link)
 	if err != nil {
 		t.Fatal(err)
 	}
-	warnings := applyDirectDialOptions([]*ProxyConfig{cfg}, false, directDialOptions{noise: noise})
-	ob := buildOutbound(cfg, "proxy", 0)
+	warnings := ApplyDirectDialOptions([]*ProxyConfig{cfg}, false, DirectDialOptions{Noise: noise})
+	ob := BuildOutbound(cfg, "proxy", 0)
 	raw, _ := json.Marshal(map[string]any{"outbounds": []any{ob}})
 	if _, err := serial.LoadJSONConfig(strings.NewReader(string(raw))); err != nil {
 		t.Fatalf("Xray rejects %s: %v\n%s", link, err, raw)
 	}
-	udp, _ := dig(ob, "streamSettings", "finalmask", "udp").([]any)
+	udp, _ := testutil.Dig(ob, "streamSettings", "finalmask", "udp").([]any)
 	return udp, warnings
 }
 
@@ -146,7 +148,7 @@ func TestNoiseLinkMaskKept(t *testing.T) {
 	if !reflect.DeepEqual(masks, want["udp"]) {
 		t.Errorf("link's own masks changed: %v", masks)
 	}
-	if got := dig(masks, 0, "settings", "noise", 0, "packet"); got != "mine" {
+	if got := testutil.Dig(masks, 0, "settings", "noise", 0, "packet"); got != "mine" {
 		t.Errorf("noise = %v, want the link's", got)
 	}
 }
@@ -154,13 +156,13 @@ func TestNoiseLinkMaskKept(t *testing.T) {
 func TestNoiseNotApplied(t *testing.T) {
 	noise := mustNoise(t, `[{"rand":"10-20"}]`)
 	// -socks5-chain (kcp, which could chain): not added, with a warning.
-	cfg, _ := parseProxyLink("vless://b831381d-6324-4d53-ad4f-8cda48b30811@vpn.example.com:443?type=kcp&security=none&encryption=none")
-	if w := applyDirectDialOptions([]*ProxyConfig{cfg}, true, directDialOptions{noise: noise}); cfg.Noise != nil || len(w) != 1 || !strings.Contains(w[0], "-local-socks5") {
+	cfg, _ := ParseProxyLink("vless://b831381d-6324-4d53-ad4f-8cda48b30811@vpn.example.com:443?type=kcp&security=none&encryption=none")
+	if w := ApplyDirectDialOptions([]*ProxyConfig{cfg}, true, DirectDialOptions{Noise: noise}); cfg.Noise != nil || len(w) != 1 || !strings.Contains(w[0], "-local-socks5") {
 		t.Errorf("chain: noise %v, warnings %q", cfg.Noise, w)
 	}
 	// The kernel's own local address.
-	local, _ := parseProxyLink("hy2://pass@127.0.0.1:443?sni=vpn.example.com")
-	if applyDirectDialOptions([]*ProxyConfig{local}, false, directDialOptions{noise: noise}); local.Noise != nil {
+	local, _ := ParseProxyLink("hy2://pass@127.0.0.1:443?sni=vpn.example.com")
+	if ApplyDirectDialOptions([]*ProxyConfig{local}, false, DirectDialOptions{Noise: noise}); local.Noise != nil {
 		t.Error("local address: noise added")
 	}
 }
@@ -170,7 +172,7 @@ func TestNoiseWireGuard(t *testing.T) {
 	iface := &WireGuardInterfaceConfig{PrivateKey: "aGVsbG8gd29ybGQgaGVsbG8gd29ybGQgaGVsbG8gd28=", Address: []string{"10.0.0.2/32"}}
 	peer := &WireGuardPeerConfig{PublicKey: "aGVsbG8gd29ybGQgaGVsbG8gd29ybGQgaGVsbG8gd28=", Endpoint: "203.0.113.7:51820"}
 	for _, n := range []map[string]any{nil, noise} {
-		raw, err := buildWireGuardXrayConfig(iface, peer, "127.0.0.1:1080", "", []string{"8.8.8.8"}, "", false, "", "", routeSpec{}, false, n)
+		raw, err := BuildWireGuardXrayConfig(iface, peer, "127.0.0.1:1080", "", []string{"8.8.8.8"}, "", false, "", "", RouteSpec{}, false, n)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -179,21 +181,21 @@ func TestNoiseWireGuard(t *testing.T) {
 		}
 		var xcfg map[string]any
 		json.Unmarshal(raw, &xcfg)
-		ss := dig(outboundByTag(t, xcfg, "proxy"), "streamSettings")
+		ss := testutil.Dig(outboundByTag(t, xcfg, "proxy"), "streamSettings")
 		if n == nil && ss != nil {
 			t.Errorf("without -noise: streamSettings %v", ss)
 		}
-		if n != nil && !reflect.DeepEqual(dig(ss, "finalmask", "udp"), []any{map[string]any{"type": "noise", "settings": map[string]any{"noise": []any{map[string]any{"type": "str", "packet": "hello", "delay": "5"}}}}}) {
+		if n != nil && !reflect.DeepEqual(testutil.Dig(ss, "finalmask", "udp"), []any{map[string]any{"type": "noise", "settings": map[string]any{"noise": []any{map[string]any{"type": "str", "packet": "hello", "delay": "5"}}}}}) {
 			t.Errorf("with -noise: streamSettings %v", ss)
 		}
 	}
 }
 
 func TestNoiseTestLinks(t *testing.T) {
-	// -test-links builds the outbound through the same applyDirectDialOptions as -link.
-	cfg, _ := parseProxyLink("hy2://pass@vpn.example.com:443")
-	applyDirectDialOptions([]*ProxyConfig{cfg}, false, directDialOptions{noise: mustNoise(t, `[{"rand":"10-20"}]`)})
-	if got := maskTypes(dig(buildOutbound(cfg, "proxy", 0), "streamSettings", "finalmask", "udp").([]any)); !reflect.DeepEqual(got, []string{"noise"}) {
+	// -test-links builds the outbound through the same ApplyDirectDialOptions as -link.
+	cfg, _ := ParseProxyLink("hy2://pass@vpn.example.com:443")
+	ApplyDirectDialOptions([]*ProxyConfig{cfg}, false, DirectDialOptions{Noise: mustNoise(t, `[{"rand":"10-20"}]`)})
+	if got := maskTypes(testutil.Dig(BuildOutbound(cfg, "proxy", 0), "streamSettings", "finalmask", "udp").([]any)); !reflect.DeepEqual(got, []string{"noise"}) {
 		t.Errorf("udp masks = %v", got)
 	}
 }
@@ -202,7 +204,7 @@ func TestNoiseTestLinks(t *testing.T) {
 // its finalmask, as the transports do.
 func dialMasked(t *testing.T, ob map[string]any, dest xnet.Destination) (net.Conn, error) {
 	t.Helper()
-	raw, _ := json.Marshal(dig(ob, "streamSettings"))
+	raw, _ := json.Marshal(testutil.Dig(ob, "streamSettings"))
 	var sc conf.StreamConfig
 	if err := json.Unmarshal(raw, &sc); err != nil {
 		t.Fatal(err)
@@ -228,9 +230,9 @@ func TestNoiseOnTheWire(t *testing.T) {
 	defer ln.Close()
 	port := ln.LocalAddr().(*net.UDPAddr).Port
 
-	cfg, _ := parseProxyLink("hy2://pass@127.0.0.1:443?obfs=salamander&obfs-password=secret12")
+	cfg, _ := ParseProxyLink("hy2://pass@127.0.0.1:443?obfs=salamander&obfs-password=secret12")
 	cfg.Noise = mustNoise(t, `[{"type":"str","packet":"NOISE-1"},{"type":"hex","packet":"4e4f4953452d32","delay":"1"}]`)
-	conn, err := dialMasked(t, buildOutbound(cfg, "proxy", 0), xnet.UDPDestination(xnet.LocalHostIP, xnet.Port(port)))
+	conn, err := dialMasked(t, BuildOutbound(cfg, "proxy", 0), xnet.UDPDestination(xnet.LocalHostIP, xnet.Port(port)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,10 +268,10 @@ func TestUDPHopDialsWithOtherMasks(t *testing.T) {
 		// The old quicParams.udpHop of fm= is migrated the same way.
 		"hy2://pass@127.0.0.1:443?fm=" + url.QueryEscape(`{"udp":[{"type":"salamander","settings":{"password":"secret12"}}],"quicParams":{"udpHop":{"ports":"20000-20010"}}}`),
 	} {
-		cfg, _ := parseProxyLink(link)
+		cfg, _ := ParseProxyLink(link)
 		cfg.Noise = mustNoise(t, `[{"rand":"10-20"}]`)
-		ob := buildOutbound(cfg, "proxy", 0)
-		if got := maskTypes(dig(ob, "streamSettings", "finalmask", "udp").([]any)); !reflect.DeepEqual(got, []string{"salamander", "noise", "udphop"}) {
+		ob := BuildOutbound(cfg, "proxy", 0)
+		if got := maskTypes(testutil.Dig(ob, "streamSettings", "finalmask", "udp").([]any)); !reflect.DeepEqual(got, []string{"salamander", "noise", "udphop"}) {
 			t.Errorf("%s: masks %v", link, got)
 		}
 		conn, err := dialMasked(t, ob, xnet.UDPDestination(xnet.LocalHostIP, 20000))

@@ -1,4 +1,4 @@
-package main
+package linktest
 
 import (
 	"bufio"
@@ -19,25 +19,26 @@ import (
 	"sync/atomic"
 	"time"
 
-	applog "github.com/xtls/xray-core/app/log"
 	commlog "github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
-	xserial "github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf/serial"
+
+	"vless-client/internal/geofilter"
+	"vless-client/internal/xrayconf"
 )
 
-// linkTestOptions holds the settings shared by every -test-links/-test-configs check.
-type linkTestOptions struct {
-	url           string
-	timeout       time.Duration
-	dns           []string
-	queryStrategy string
-	fragment      map[string]any
-	noise         map[string]any
-	serverResolve *serverResolve
-	rounds        int // timed requests after the warm-up, see measureDelay
+// Options holds the settings shared by every -test-links/-test-configs check.
+type Options struct {
+	URL           string
+	Timeout       time.Duration
+	DNS           []string
+	QueryStrategy string
+	Fragment      map[string]any
+	Noise         map[string]any
+	ServerResolve *xrayconf.ServerResolve
+	Rounds        int // timed requests after the warm-up, see measureDelay
 }
 
 // linkTestResult is one line of -test-links/-test-configs output. Index is the link's line
@@ -49,11 +50,11 @@ type linkTestResult struct {
 	Error string `json:"error,omitempty"`
 }
 
-// runLinkTests is the -test-links mode: it measures each link's real delay (HTTP requests to
+// RunLinks is the -test-links mode: it measures each link's real delay (HTTP requests to
 // opts.url through that server, like v2rayNG's, see measureDelay) with up to concurrency checks
 // at a time, and writes one JSON line per link to stdout as soon as its check is done. Checks
 // still running when ctx is canceled are dropped without output.
-func runLinkTests(ctx context.Context, input io.Reader, concurrency int, opts linkTestOptions, debug bool) error {
+func RunLinks(ctx context.Context, input io.Reader, concurrency int, opts Options, debug bool) error {
 	links, err := readLinkLines(input)
 	if err != nil {
 		return err
@@ -211,8 +212,8 @@ func readLinkLines(input io.Reader) ([]string, error) {
 
 // testLink starts a throwaway Xray instance with link as its only outbound and times one HTTP
 // request to opts.url through it, from sending the request to receiving the response status.
-func testLink(ctx context.Context, link string, opts linkTestOptions) (time.Duration, error) {
-	cfg, err := parseProxyLink(link)
+func testLink(ctx context.Context, link string, opts Options) (time.Duration, error) {
+	cfg, err := xrayconf.ParseProxyLink(link)
 	if err != nil {
 		return 0, fmt.Errorf("invalid link: %v", err)
 	}
@@ -222,22 +223,22 @@ func testLink(ctx context.Context, link string, opts linkTestOptions) (time.Dura
 		cfg.Params["sni"] = cfg.Address
 	}
 	// One result line per link: the per-link notes (e.g. -noise on a TCP transport) aren't logged.
-	applyDirectDialOptions([]*ProxyConfig{cfg}, false, directDialOptions{
-		fragment:      opts.fragment,
-		noise:         opts.noise,
-		resolve:       opts.serverResolve,
-		queryStrategy: opts.queryStrategy,
+	xrayconf.ApplyDirectDialOptions([]*xrayconf.ProxyConfig{cfg}, false, xrayconf.DirectDialOptions{
+		Fragment:      opts.Fragment,
+		Noise:         opts.Noise,
+		Resolve:       opts.ServerResolve,
+		QueryStrategy: opts.QueryStrategy,
 	})
 	// No mux: it would skew the first connection's time.
 	xcfg := map[string]any{
-		"dns":       buildDNS(opts.dns, opts.queryStrategy),
-		"outbounds": []any{buildOutbound(cfg, "proxy", 0)},
+		"dns":       xrayconf.BuildDNS(opts.DNS, opts.QueryStrategy),
+		"outbounds": []any{xrayconf.BuildOutbound(cfg, "proxy", 0)},
 	}
 	// The resolving goes through xray-core's process-wide DNS client, so such a check runs alone
 	// (needsOwnDialer sees the sockopt.domainStrategy). There's no warm-up here: each check is its
 	// own instance, and its untimed warm-up request makes the first lookup, with the ordinary
 	// timeout, falling back to the system resolver as in -link mode if DoH doesn't answer in time.
-	applyServerResolve(xcfg, opts.serverResolve, resolveDomains([]*ProxyConfig{cfg}), serverResolveTimeoutMs)
+	xrayconf.ApplyServerResolve(xcfg, opts.ServerResolve, xrayconf.ResolveDomains([]*xrayconf.ProxyConfig{cfg}), xrayconf.ServerResolveTimeoutMs)
 	return measureConfig(ctx, xcfg, opts, "invalid link")
 }
 
@@ -258,11 +259,11 @@ func needsOwnDialer(xcfg map[string]any) bool {
 		return true
 	}
 	usesStrategy := func(m map[string]any, key string) bool {
-		k, ok := findKey(m, key)
+		k, ok := geofilter.FindKey(m, key)
 		if !ok {
 			return false
 		}
-		s := strings.ToLower(asString(m[k]))
+		s := strings.ToLower(xrayconf.AsString(m[k]))
 		return s != "" && s != "asis"
 	}
 	for _, o := range outbounds {
@@ -273,9 +274,9 @@ func needsOwnDialer(xcfg map[string]any) bool {
 		if usesStrategy(ob, "targetStrategy") {
 			return true
 		}
-		if k, ok := findKey(ob, "streamSettings"); ok {
+		if k, ok := geofilter.FindKey(ob, "streamSettings"); ok {
 			if ss, ok := ob[k].(map[string]any); ok {
-				if k, ok := findKey(ss, "sockopt"); ok {
+				if k, ok := geofilter.FindKey(ss, "sockopt"); ok {
 					if so, ok := ss[k].(map[string]any); ok && usesStrategy(so, "domainStrategy") {
 						return true
 					}
@@ -289,11 +290,11 @@ func needsOwnDialer(xcfg map[string]any) bool {
 // measureConfig starts a throwaway Xray instance from xcfg (an Xray JSON config without "log";
 // its first outbound gets all traffic) and measures the delay through it with measureDelay.
 // Errors building the instance are prefixed with invalid. Geo entries naming missing categories
-// are dropped (filterGeoConfig).
-func measureConfig(ctx context.Context, xcfg map[string]any, opts linkTestOptions, invalid string) (d time.Duration, err error) {
+// are dropped (geofilter.Filter).
+func measureConfig(ctx context.Context, xcfg map[string]any, opts Options, invalid string) (d time.Duration, err error) {
 	// Entries naming missing geo categories are dropped quietly: each check has its own result
 	// line, and the server is measured all the same.
-	if _, err := filterGeoConfig(xcfg, geoFileCodes); err != nil {
+	if _, err := geofilter.Filter(xcfg, geofilter.FileCodes); err != nil {
 		return 0, err
 	}
 	own := needsOwnDialer(xcfg)
@@ -306,7 +307,7 @@ func measureConfig(ctx context.Context, xcfg map[string]any, opts linkTestOption
 	if err != nil {
 		return 0, fmt.Errorf("%s: %v", invalid, err)
 	}
-	config.App = withoutLogApp(config.App)
+	config.App = xrayconf.WithoutLogApp(config.App)
 
 	// Held until the instance is closed (deferred calls run last to first).
 	if own {
@@ -336,7 +337,7 @@ func measureConfig(ctx context.Context, xcfg map[string]any, opts linkTestOption
 			}
 			return core.Dial(session.TrackedConnectionError(ctx, tracker), server, dest)
 		}, tracker.get
-	}, opts.url, opts.timeout, opts.rounds)
+	}, opts.URL, opts.Timeout, opts.Rounds)
 }
 
 // dialFunc opens the connection of one HTTP request.
@@ -348,8 +349,8 @@ type requestDialer func() (dialFunc, func() error)
 
 // Bounds of -test-rounds.
 const (
-	minTestRounds = 1
-	maxTestRounds = 5
+	MinRounds = 1
+	MaxRounds = 5
 )
 
 // measureDelay measures the delay of the path newDialer opens, the way a request through an
@@ -418,22 +419,6 @@ func timeRequest(ctx context.Context, newDialer requestDialer, url string, timeo
 	d := time.Since(start)
 	resp.Body.Close()
 	return d, nil
-}
-
-// withoutLogApp drops Xray's log app from a built config. Each instance's log app would
-// otherwise register itself as the process-wide log handler (writing to stdout), replacing the
-// one runLinkTests installed, and silence all logging once that instance closes.
-func withoutLogApp(apps []*xserial.TypedMessage) []*xserial.TypedMessage {
-	kept := apps[:0]
-	for _, app := range apps {
-		if inst, err := app.GetInstance(); err == nil {
-			if _, ok := inst.(*applog.Config); ok {
-				continue
-			}
-		}
-		kept = append(kept, app)
-	}
-	return kept
 }
 
 // outboundError receives the error of the check's outbound connection via

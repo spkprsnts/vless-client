@@ -1,4 +1,4 @@
-package main
+package xrayconf
 
 import (
 	"bytes"
@@ -10,14 +10,14 @@ import (
 	"github.com/xtls/xray-core/infra/conf"
 )
 
-// parseNoise turns -noise, a JSON array of Xray finalmask noise items (the "noise" field of the
+// ParseNoise turns -noise, a JSON array of Xray finalmask noise items (the "noise" field of the
 // "noise" UDP mask: {rand, randRange, type, packet, delay}), into that UDP mask, checked by
 // building it the way Xray will. Empty means off (nil).
 //
 // One spelling Xray itself rejects is accepted: {"type":"rand","packet":"10-20"}, Freedom's old
 // "noises" form, which apps still produce from providers' "noises-type: rand" settings. finalmask
 // has no "rand" type, the random size range goes in "rand", so the item is rewritten to that.
-func parseNoise(v string) (map[string]any, error) {
+func ParseNoise(v string) (map[string]any, error) {
 	if strings.TrimSpace(v) == "" {
 		return nil, nil
 	}
@@ -56,7 +56,7 @@ func parseNoise(v string) (map[string]any, error) {
 }
 
 // normalizeRandNoise rewrites an old-style {"type":"rand","packet":<range>} item to finalmask's
-// {"rand":<range>} (see parseNoise).
+// {"rand":<range>} (see ParseNoise).
 func normalizeRandNoise(item map[string]any) {
 	t, _ := item["type"].(string)
 	if !strings.EqualFold(t, "rand") {

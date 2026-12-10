@@ -1,4 +1,4 @@
-package main
+package xrayconf
 
 import (
 	"bytes"
@@ -39,16 +39,16 @@ const (
 // It is not an inbound's tag, so the DNS hijack rule (socks-in only) still doesn't catch them.
 const routingDNSTag = "dns-query"
 
-// dpiRouteTagPrefix starts the ruleTag of every rule watchDPIRoute switches: the -route-dpi ones
+// dpiRouteTagPrefix starts the ruleTag of every rule WatchDPIRoute switches: the -route-dpi ones
 // (dpi-route, dpi-route-ip, dpi-route-quic, dpi-route-quic-ip) and the -routing "dpi" ones
 // (dpi-route-<n>, dpi-route-<n>-ip, dpi-route-<n>-quic, dpi-route-<n>-ip-quic, n being the rule's
 // number in the file).
 const dpiRouteTagPrefix = dpiRuleTag + "-"
 
-// routingConfig is a validated -routing file.
-type routingConfig struct {
-	defaultDirect bool
-	rules         []routeRule // the enabled rules, in file order
+// RoutingConfig is a validated -routing file.
+type RoutingConfig struct {
+	DefaultDirect bool
+	Rules         []routeRule // the enabled rules, in file order
 }
 
 // routeRule is one enabled rule of a -routing file. Empty fields are conditions it doesn't have.
@@ -80,10 +80,10 @@ func (r routeRule) hasConditions() bool {
 	return len(r.domain) > 0 || len(r.ip) > 0 || r.port != "" || r.network != "" || len(r.protocol) > 0
 }
 
-// dpiRules returns the "dpi" rules of c.
-func (c *routingConfig) dpiRules() []routeRule {
+// DPIRules returns the "dpi" rules of c.
+func (c *RoutingConfig) DPIRules() []routeRule {
 	var out []routeRule
-	for _, r := range c.rules {
+	for _, r := range c.Rules {
 		if r.action == routeActionDPI {
 			out = append(out, r)
 		}
@@ -91,8 +91,8 @@ func (c *routingConfig) dpiRules() []routeRule {
 	return out
 }
 
-// loadRoutingFile reads and validates the -routing file at path.
-func loadRoutingFile(path string) (*routingConfig, error) {
+// LoadRoutingFile reads and validates the -routing file at path.
+func LoadRoutingFile(path string) (*RoutingConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -188,7 +188,7 @@ func describeJSONError(err error) error {
 // parseRoutingConfig parses and validates a -routing file. Unknown fields are errors: a misspelt
 // condition would otherwise silently widen its rule to everything. Disabled rules are skipped
 // without further checks, but must still be well-formed JSON with known fields.
-func parseRoutingConfig(data []byte) (*routingConfig, error) {
+func parseRoutingConfig(data []byte) (*RoutingConfig, error) {
 	var f routingFileJSON
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -203,12 +203,12 @@ func parseRoutingConfig(data []byte) (*routingConfig, error) {
 		return nil, errors.New("unexpected data after the JSON object")
 	}
 
-	c := &routingConfig{}
+	c := &RoutingConfig{}
 	if f.Default != nil {
 		switch d := strings.ToLower(strings.TrimSpace(*f.Default)); d {
 		case "", routeActionProxy:
 		case routeActionDirect:
-			c.defaultDirect = true
+			c.DefaultDirect = true
 		default:
 			return nil, fmt.Errorf(`invalid "default" %q (want "proxy" or "direct")`, *f.Default)
 		}
@@ -232,7 +232,7 @@ func parseRoutingConfig(data []byte) (*routingConfig, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: %v", ruleLabel(num, rj.Name), err)
 		}
-		c.rules = append(c.rules, r)
+		c.Rules = append(c.Rules, r)
 	}
 	return c, nil
 }
@@ -470,11 +470,11 @@ func canonicalNetwork(s string) (string, error) {
 	return "udp", nil
 }
 
-// routeSpec is what a generated config's routing is built from: the -route-* flags, or a -routing
+// RouteSpec is what a generated config's routing is built from: the -route-* flags, or a -routing
 // file (file set; the -route-* fields are then empty). dpiSocks is -dpi-socks, empty when off.
-type routeSpec struct {
-	direct, block, dpiSocks, dpi string
-	file                         *routingConfig
+type RouteSpec struct {
+	Direct, Block, DPISocks, DPI string
+	File                         *RoutingConfig
 }
 
 // builtRouting is the routing of a generated config, apart from the DNS hijack rule.
@@ -488,11 +488,11 @@ type builtRouting struct {
 
 // build builds the routing of s. proxy is where the tunnel's traffic goes: {"outboundTag":
 // "proxy"}, or {"balancerTag": "balancer"} with a dual route.
-func (s routeSpec) build(proxy map[string]any) builtRouting {
-	if s.file != nil {
-		return buildRoutingFile(s.file, defaultGeoTags, proxy, s.dpiSocks)
+func (s RouteSpec) build(proxy map[string]any) builtRouting {
+	if s.File != nil {
+		return buildRoutingFile(s.File, defaultGeoTags, proxy, s.DPISocks)
 	}
-	outbounds, rules, domainStrategy := buildGeoRouting(s.direct, s.block, s.dpiSocks, s.dpi)
+	outbounds, rules, domainStrategy := buildGeoRouting(s.Direct, s.Block, s.DPISocks, s.DPI)
 	return builtRouting{
 		outbounds:      outbounds,
 		rules:          rules,
@@ -513,15 +513,15 @@ func withTarget(rule, target map[string]any) map[string]any {
 //   - each rule in order, split into its domain half and ip half (see the top of this file);
 //   - "dpi" rules only with dpiSocks set. Each half is preceded by a copy limited to UDP 443 that
 //     goes to tags.block, so QUIC can't slip past the DPI bypass (as with -route-dpi), and all of
-//     them carry ruleTags starting with dpiRouteTagPrefix so watchDPIRoute can switch them. A "dpi"
-//     rule without conditions takes the built-in defaultRouteDPI domains.
+//     them carry ruleTags starting with dpiRouteTagPrefix so WatchDPIRoute can switch them. A "dpi"
+//     rule without conditions takes the built-in DefaultRouteDPI domains.
 //
 // Outbounds are added only for actions some rule uses.
-func buildRoutingFile(c *routingConfig, tags geoRoutingTags, proxy map[string]any, dpiSocks string) builtRouting {
+func buildRoutingFile(c *RoutingConfig, tags geoRoutingTags, proxy map[string]any, dpiSocks string) builtRouting {
 	b := builtRouting{domainStrategy: "AsIs"}
 	var useBlock, useDPI, useBypass bool
 
-	if c.defaultDirect {
+	if c.DefaultDirect {
 		useBypass = true
 		b.dnsTag = routingDNSTag
 		b.rules = append(b.rules, withTarget(map[string]any{
@@ -530,13 +530,13 @@ func buildRoutingFile(c *routingConfig, tags geoRoutingTags, proxy map[string]an
 		}, proxy))
 	}
 
-	for _, r := range c.rules {
+	for _, r := range c.Rules {
 		if r.action == routeActionDPI && dpiSocks == "" {
 			continue
 		}
 		domain := r.domain
 		if r.action == routeActionDPI && !r.hasConditions() {
-			domain, _ = parseRouteSpec(defaultRouteDPI)
+			domain, _ = ParseRouteSpec(DefaultRouteDPI)
 		}
 
 		// The halves: domain, then ip; a rule with neither is one rule without them.
@@ -624,7 +624,7 @@ func buildRoutingFile(c *routingConfig, tags geoRoutingTags, proxy map[string]an
 	}
 
 	b.final = map[string]any{"type": "field", "network": "tcp,udp"}
-	if c.defaultDirect {
+	if c.DefaultDirect {
 		b.final["outboundTag"] = tags.bypass
 	} else {
 		withTarget(b.final, proxy)
@@ -632,49 +632,10 @@ func buildRoutingFile(c *routingConfig, tags geoRoutingTags, proxy map[string]an
 	return b
 }
 
-// routingConflicts returns the -route-* flags given together with -routing, which replaces them.
-func routingConflicts(routeDirect, routeBlock, routeDPI string) []string {
-	var names []string
-	for _, f := range []namedFlag{
-		{"-route-direct", routeDirect != ""},
-		{"-route-block", routeBlock != ""},
-		{"-route-dpi", routeDPI != ""},
-	} {
-		if f.set {
-			names = append(names, f.name)
-		}
-	}
-	return names
-}
-
-// loadRoutingFlag checks -routing against the flags it replaces and loads it. It returns nil
-// without -routing, and with -xray-json, which ignores it (the file isn't read then), and the
-// lines to log.
-func loadRoutingFlag(path string, xrayJSON bool, routeDirect, routeBlock, routeDPI string) (*routingConfig, []string, error) {
-	if path == "" {
-		return nil, nil, nil
-	}
-	if names := routingConflicts(routeDirect, routeBlock, routeDPI); len(names) > 0 {
-		return nil, nil, fmt.Errorf("-routing replaces -route-direct/-route-block/-route-dpi: remove %s (or move its entries into the -routing file)", strings.Join(names, ", "))
-	}
-	if xrayJSON {
-		return nil, []string{"warning: -routing is ignored with -xray-json (the config brings its own)"}, nil
-	}
-	c, err := loadRoutingFile(path)
-	if err != nil {
-		return nil, nil, fmt.Errorf("Invalid -routing file %s: %v", path, err)
-	}
-	def := routeActionProxy
-	if c.defaultDirect {
-		def = routeActionDirect
-	}
-	return c, []string{fmt.Sprintf("Routing: %s from %s, default %s", plural(len(c.rules), "rule"), path, def)}, nil
-}
-
-// routingDPILabel names the "dpi" rules of c for the "DPI route:" log line, "" if there are none.
-func routingDPILabel(c *routingConfig) string {
+// RoutingDPILabel names the "dpi" rules of c for the "DPI route:" log line, "" if there are none.
+func RoutingDPILabel(c *RoutingConfig) string {
 	var parts []string
-	for _, r := range c.dpiRules() {
+	for _, r := range c.DPIRules() {
 		l := r.label()
 		if !r.hasConditions() {
 			l += ": YouTube, Discord (built-in list)"
