@@ -50,10 +50,11 @@ func TestGeoFilterRouteFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	build := func(routeDirect, routeDPI string) []byte {
+	build := func(route RouteSpec) []byte {
 		t.Helper()
+		route.DPISocks = "127.0.0.1:1082"
 		raw, err := BuildXrayConfig([]*ProxyConfig{cfg}, "", "", "", "127.0.0.1:1080", "", []string{"8.8.8.8"}, "", false, 30, 0, "", "",
-			RouteSpec{Direct: routeDirect, DPISocks: "127.0.0.1:1082", DPI: routeDPI}, "http://x/", false, false, false, nil)
+			route, "http://x/", false, false, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -78,13 +79,21 @@ func TestGeoFilterRouteFlags(t *testing.T) {
 		return out
 	}
 
-	// -route-direct "geosite:missing,ya.ru" keeps ya.ru; -route-dpi keeps its present entry.
-	raw := build("geosite:missing,ya.ru", "geosite:missing,domain:youtube.com")
+	// A -routing "direct" rule with "geosite:missing,ya.ru" keeps ya.ru, its "block" rule with
+	// "geosite:missing,geoip:ru" keeps geoip:ru; a "dpi" rule keeps its present entry.
+	raw := build(RouteSpec{File: mustRouting(t, `{"rules": [
+		{"action": "block", "domain": ["geosite:missing"], "ip": ["geoip:ru"]},
+		{"action": "direct", "domain": ["geosite:missing", "ya.ru"]},
+		{"action": "dpi", "domain": ["geosite:missing", "domain:youtube.com"]}
+	]}`)})
 	rules := rulesByOut(raw)
 	if d := rules["bypass-out"]; len(d) != 1 || !reflect.DeepEqual(d[0]["domain"], []any{"ya.ru"}) {
 		t.Errorf("bypass rules = %v, want domain [ya.ru]", d)
 	}
-	if d := rules[dpiOutboundTag]; len(d) != 1 || d[0]["ruleTag"] != dpiRuleTag || !reflect.DeepEqual(d[0]["domain"], []any{"domain:youtube.com"}) {
+	if d := rules["block-out"]; len(d) != 2 || d[0]["domain"] != nil || !reflect.DeepEqual(d[0]["ip"], []any{"geoip:ru"}) || d[1]["ruleTag"] != "dpi-route-3-quic" {
+		t.Errorf("block rules = %v, want ip [geoip:ru], then the QUIC copy of the dpi rule", d)
+	}
+	if d := rules[dpiOutboundTag]; len(d) != 1 || d[0]["ruleTag"] != "dpi-route-3" || !reflect.DeepEqual(d[0]["domain"], []any{"domain:youtube.com"}) {
 		t.Errorf("dpi rules = %v", d)
 	}
 	on, off := loadAndSwitchDPI(t, raw)
@@ -92,8 +101,18 @@ func TestGeoFilterRouteFlags(t *testing.T) {
 		t.Errorf("DPI switch: %d rules on, %d off", len(on.Rule), len(off.Rule))
 	}
 
+	// -route-dpi "geosite:missing,domain:youtube.com" keeps its present entry.
+	raw = build(RouteSpec{DPI: "geosite:missing,domain:youtube.com"})
+	if d := rulesByOut(raw)[dpiOutboundTag]; len(d) != 1 || d[0]["ruleTag"] != "dpi-route-1" || !reflect.DeepEqual(d[0]["domain"], []any{"domain:youtube.com"}) {
+		t.Errorf("-route-dpi rules = %v", d)
+	}
+	on, off = loadAndSwitchDPI(t, raw)
+	if len(on.Rule)-len(off.Rule) != 2 {
+		t.Errorf("-route-dpi switch: %d rules on, %d off", len(on.Rule), len(off.Rule))
+	}
+
 	// -route-dpi with only a missing category: no DPI rules left, the switch still works.
-	raw = build("", "geosite:missing")
+	raw = build(RouteSpec{DPI: "geosite:missing"})
 	for _, r := range rulesByOut(raw)["block-out"] {
 		if isDPIRuleTag(r["ruleTag"].(string)) {
 			t.Errorf("DPI QUIC rule left: %v", r)

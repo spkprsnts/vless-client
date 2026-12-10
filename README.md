@@ -139,7 +139,7 @@ It applies to `-link` (vless, trojan and hysteria2, the `-direct-address` route 
 
 It adds a `{"type":"noise","settings":{"noise":[...]}}` mask to `finalmask.udp` of the connections that run over UDP: Hysteria2, mKCP, XHTTP over HTTP/3 (`security=tls&alpn=h3`) and WireGuard (`-wg-*`). TCP transports (plain TCP, WS, gRPC, HTTPUpgrade, XHTTP over HTTP/1.1 or 2) are left alone with a warning. The mask goes after the other UDP masks of the link (`salamander`, `mkcp-legacy`, `header-custom`) and before `udphop`, so its packets go onto the wire as they are, ahead of the first real packet to each destination, while the real packets are still obfuscated as before. A link that brings its own `noise` mask via `fm=` keeps it. It applies to `-link`, `-wg` and `-test-links`, not to a loopback `-local-address` or `-socks5-chain` connections, and `-xray-json` ignores it with a warning.
 
-**Dead-connection timeout:** `-tcp-user-timeout SECONDS` (default `30`, `0` = off) sets `TCP_USER_TIMEOUT` on the TCP connections this client opens to the server (Xray's `sockopt.tcpUserTimeout`, plus TCP keepalive at 15s idle / 15s interval so an idle connection is checked too). When the network changes under a connection (Wi-Fi to mobile, a Wi-Fi without Internet) the old socket can silently keep sending into the void for ~15 minutes, and with `-mux` everything shares that one socket. With this option the connection is dropped after the timeout without an ACK and Xray redials. It applies to vless/trojan links (the `-direct-address` route and the `-socks5-chain` outbound too, which keeps its `dialerProxy`). Hysteria2 and mKCP are UDP, and loopback `-local-address` hops, `-route-direct` traffic and `-test-links` are left alone. Linux/Android only.
+**Dead-connection timeout:** `-tcp-user-timeout SECONDS` (default `30`, `0` = off) sets `TCP_USER_TIMEOUT` on the TCP connections this client opens to the server (Xray's `sockopt.tcpUserTimeout`, plus TCP keepalive at 15s idle / 15s interval so an idle connection is checked too). When the network changes under a connection (Wi-Fi to mobile, a Wi-Fi without Internet) the old socket can silently keep sending into the void for ~15 minutes, and with `-mux` everything shares that one socket. With this option the connection is dropped after the timeout without an ACK and Xray redials. It applies to vless/trojan links (the `-direct-address` route and the `-socks5-chain` outbound too, which keeps its `dialerProxy`). Hysteria2 and mKCP are UDP, and loopback `-local-address` hops, traffic of `-routing` `direct` rules and `-test-links` are left alone. Linux/Android only.
 
 ### mKCP
 
@@ -300,13 +300,10 @@ Connect through an upstream SOCKS5 that requires auth:
 
 ## Geosite/geoip routing
 
-`-route-direct` and `-route-block` let you bypass or
-drop traffic before it reaches the tunnel, using the same rule syntax as Xray's `routing.rules`. This works
-in every mode (VLESS/Trojan/Hysteria2, WireGuard, and standalone SOCKS5). For ordered rules with ports,
-networks, protocols or "direct by default", use a [`-routing` file](#ordered-routing-rules--routing)
-instead.
-
-Each is a comma-separated list of entries:
+Routing by domain and IP category goes through a [`-routing` file](#ordered-routing-rules--routing): its
+`direct` rules bypass the tunnel and its `block` rules drop traffic, in every mode (VLESS/Trojan/Hysteria2,
+WireGuard, and standalone SOCKS5). The `domain` and `ip` lists of its rules, and [`-route-dpi`](#dpi-bypass-route),
+take these entries:
 
 - `geosite:name` — a domain category from `geosite.dat` (e.g. `geosite:cn`, `geosite:category-ads-all`)
 - `geoip:name` — an IP range category from `geoip.dat` (e.g. `geoip:cn`, `geoip:private`)
@@ -318,23 +315,27 @@ official [v2fly](https://github.com/v2fly) builds — placed in a directory poin
 (or the `XRAY_LOCATION_ASSET` environment variable, which `-assets-path` sets for you). Plain domains/CIDRs
 don't need any data file.
 
-Entries in one list are alternatives: a connection matches if it hits *any* of them, domains and IPs mixed freely
-(`geosite:` and `geoip:` entries don't have to agree). Block rules are checked before direct rules, so blocking a specific domain still works even if it also
-falls under a category you're routing directly. When any `geoip:`/CIDR entry is used, `domainStrategy`
-automatically switches to `IPIfNonMatch` so domains get resolved for IP matching; otherwise it stays `AsIs`.
+For example, ads blocked and Chinese sites and private addresses straight out, everything else through the
+tunnel (`rules.json`):
+
+```json
+{"rules": [
+  {"action": "block", "domain": ["geosite:category-ads-all"]},
+  {"action": "direct", "domain": ["geosite:cn"], "ip": ["geoip:cn", "geoip:private"]}
+]}
+```
 
 ```bash
 ./vless-client -link "vless://..." -listen 127.0.0.1:1080 \
   -assets-path /etc/xray/assets \
-  -route-direct "geosite:cn,geoip:cn,geoip:private" \
-  -route-block "geosite:category-ads-all"
+  -routing rules.json
 ```
 
 ### Missing categories
 
 Geo file sets differ (runetfreedom, roscomvpn, v2fly, Loyalsoldier, ...), and Xray refuses a whole config when
 one entry names a category the installed file doesn't have. So before the config is loaded (in every mode,
-for `-route-direct`/`-route-block`/`-route-dpi` as well as for a [`-xray-json`](#ready-made-xray-config)
+for `-routing` and `-route-dpi` as well as for a [`-xray-json`](#ready-made-xray-config)
 config's rules and `dns`), vless-client drops the `geosite:`, `geoip:` and `ext:<file>:` entries whose
 category isn't in the file, and starts with the rest:
 
@@ -372,7 +373,7 @@ each check's instance quietly and measure it anyway.
 
 ### DPI bypass route
 
-`-dpi-socks host:port` (or `dpi_socks`) sends the entries in `-route-dpi` (`route_dpi`, same syntax as
+`-dpi-socks host:port` sends the entries in `-route-dpi` (same entries as
 above; empty = a built-in list of YouTube and Discord domains) through a local SOCKS5 DPI-bypass proxy such as
 [ByeDPI](https://github.com/hufrea/byedpi) instead of the tunnel. Everything else still goes through the
 tunnel. QUIC (UDP 443) to those entries is blocked, so clients fall back to TCP through the bypass.
@@ -393,9 +394,8 @@ must be a site outside such whitelists, so don't use `connectivitycheck.gstatic.
 ## Ordered routing rules (`-routing`)
 
 `-routing <file.json>` reads a list of routing rules, like the rule list of v2rayNG or
-NekoBox. It replaces `-route-direct`, `-route-block` and `-route-dpi`: giving it together with any of them
-is a startup error. Those flags keep working as before without it. The
-file is read once at startup; a file that can't be read, isn't valid JSON or has an invalid rule is a
+NekoBox. It replaces `-route-dpi`: giving both is a startup error (`-route-dpi` keeps working as before
+without it). The file is read once at startup; a file that can't be read, isn't valid JSON or has an invalid rule is a
 startup error naming the rule (counted from 1, with its `name` if it has one) and what's wrong:
 
 ```
@@ -454,7 +454,7 @@ rule's `port`, `network` and `protocol`. When any rule has `ip`, `domainStrategy
 - `proxy`: through the tunnel, where the final rule sends traffic without `-routing`: the `proxy`
   outbound, or the dual-route balancer (`-direct-address`, `-local-socks5` with `-link`, `-socks5-chain`
   with `-direct-address`).
-- `direct`: straight out, through the freedom outbound `bypass-out` (the same one `-route-direct` uses).
+- `direct`: straight out, through the freedom outbound `bypass-out`.
 - `block`: dropped, through the blackhole outbound `block-out`.
 - `dpi`: through `-dpi-socks`, exactly like `-route-dpi` (see [DPI bypass route](#dpi-bypass-route)): a
   copy of the rule limited to UDP 443 goes right before it to `block-out`, so QUIC can't bypass ByeDPI
@@ -530,14 +530,14 @@ routing rules, typically ending up in the proxy tunnel) — useful for hiding DN
 
 Plain DNS queries (UDP port 53) sent through the SOCKS5 proxy are answered by these same servers, whatever resolver address they were addressed to. This lets a tun2socks layer (e.g. hev-socks5-tunnel) forward the system resolver's queries as-is to any IP, including one that only exists inside the VPN. The HTTP proxy is unaffected, since it carries no UDP.
 
-`-dns-query-strategy` (or `dns_query_strategy`) sets Xray's `queryStrategy`: `UseIP` (Xray's default), `UseIPv4` or `UseIPv6`. It applies both to the client's own lookups and to those answered through the SOCKS5 proxy. With `UseIPv4`, AAAA queries get an empty reply, which keeps apps from connecting over IPv6 when the tunnel itself has no IPv6 (on Android, IPv6 traffic would then bypass the VPN).
+`-dns-query-strategy` sets Xray's `queryStrategy`: `UseIP` (Xray's default), `UseIPv4` or `UseIPv6`. It applies both to the client's own lookups and to those answered through the SOCKS5 proxy. With `UseIPv4`, AAAA queries get an empty reply, which keeps apps from connecting over IPv6 when the tunnel itself has no IPv6 (on Android, IPv6 traffic would then bypass the VPN).
 
 ### FakeDNS
 
-`-fakedns` (or `fakedns: true`) makes every DNS lookup return a synthetic IP instead of a real one — no
+`-fakedns` makes every DNS lookup return a synthetic IP instead of a real one — no
 DNS query ever leaves the machine. When an app then connects to that fake IP, sniffing (already enabled on
-both inbounds) recovers the real domain so routing — including `-route-direct`/`-route-block` geosite/geoip
-rules — still applies as if the domain had been resolved normally.
+both inbounds) recovers the real domain so routing — including the geosite/geoip
+rules of `-routing` and `-route-dpi` — still applies as if the domain had been resolved normally.
 
 This matters for apps or protocols that resolve a hostname to an IP before connecting (rather than handing
 the domain itself to the SOCKS5/HTTP proxy, which already works fine without FakeDNS) — it saves a real DNS
@@ -662,7 +662,7 @@ of outbounds, the default outbound's tag and whether there are balancers.
 |---|---|
 | Work as usual | `-listen`, `-http`, `-proxy-user`/`-proxy-pass`, `-stats-socket`, `-assets-path`, `-debug`, `-dpi-socks`/`-route-dpi`/`-dpi-check`/`-dpi-check-interval`, `-fakedns`, `-tcp-user-timeout` |
 | Used only if the config doesn't set it | `-dns` (only without a `dns` section), `-dns-query-strategy` (only without `dns.queryStrategy`); `-fakedns` puts `fakedns` first in the config's `dns.servers` |
-| Ignored with a warning | `-route-direct`, `-route-block`, `-routing`, `-fragment`, `-noise`, `-server-resolve-doh`, `-mux`, `-hc-interval`, `-hc-destination` |
+| Ignored with a warning | `-routing`, `-fragment`, `-noise`, `-server-resolve-doh`, `-mux`, `-hc-interval`, `-hc-destination` |
 | Fatal error | `-link`, `-wg-*`, `-local-socks5`, `-local-address`, `-direct-address`, `-socks5-chain` |
 
 `-tcp-user-timeout` is applied to `vless`, `vmess`, `trojan` and `shadowsocks` outbounds (except over mKCP)
@@ -745,12 +745,10 @@ line.
 | `-mux` | `0` | Enable Mux multiplexing with given concurrency (e.g. `8`); `0` disables. Incompatible with `flow=xtls-rprx-vision` |
 | `-proxy-user` | | Username for the exposed SOCKS5/HTTP proxy |
 | `-proxy-pass` | | Password for the exposed SOCKS5/HTTP proxy |
-| `-assets-path` | | Directory containing `geoip.dat`/`geosite.dat` (sets `XRAY_LOCATION_ASSET`); required for `geosite:`/`geoip:` entries below |
-| `-route-direct` | | Comma-separated match entries (`geosite:name`, `geoip:name`, plain domain, or CIDR) routed directly, bypassing the tunnel |
-| `-route-block` | | Comma-separated match entries (same syntax) that are dropped entirely |
+| `-assets-path` | | Directory containing `geoip.dat`/`geosite.dat` (sets `XRAY_LOCATION_ASSET`); required for `geosite:`/`geoip:` entries in `-routing` and `-route-dpi` |
 | `-dpi-socks` | | Local SOCKS5 DPI-bypass proxy `host:port` (e.g. ByeDPI); see [DPI bypass route](#dpi-bypass-route) |
-| `-route-dpi` | *(YouTube, Discord)* | Comma-separated match entries (same syntax) sent through `-dpi-socks`; ignored without it |
-| `-routing` | | Path to a JSON file of ordered routing rules (actions `proxy`/`direct`/`block`/`dpi`; conditions `domain`, `ip`, `port`, `network`, `protocol`; `default` `proxy` or `direct`); replaces `-route-direct`/`-route-block`/`-route-dpi`. See [Ordered routing rules](#ordered-routing-rules--routing) |
+| `-route-dpi` | *(YouTube, Discord)* | Comma-separated match entries (`geosite:name`, `geoip:name`, plain domain, or CIDR) sent through `-dpi-socks`; ignored without it |
+| `-routing` | | Path to a JSON file of ordered routing rules (actions `proxy`/`direct`/`block`/`dpi`; conditions `domain`, `ip`, `port`, `network`, `protocol`; `default` `proxy` or `direct`); replaces `-route-dpi`. See [Ordered routing rules](#ordered-routing-rules--routing) |
 | `-dpi-check` | `https://www.youtube.com/generate_204` | URL fetched through `-dpi-socks` to check that the bypass path works |
 | `-dpi-check-interval` | `30` | Seconds between `-dpi-check` probes |
 | `-test-links` | | Check the real delay of each link in this file (`-` = stdin) and exit; see [Link latency test](#link-latency-test) |

@@ -1,8 +1,8 @@
 package xrayconf
 
 import (
-	"maps"
 	"net"
+	"slices"
 	"strings"
 
 	// Blank imports for xray-core features.
@@ -43,7 +43,7 @@ import (
 // IPs/CIDRs go to ip[]; everything else (geosite:, domain:, full:, regexp:, keyword:, or a bare domain)
 // goes to domain[]. Requires geoip.dat/geosite.dat to be reachable via -assets-path (XRAY_LOCATION_ASSET).
 // The two arrays must not share one Xray rule: conditions inside a rule are ANDed, so a mixed
-// list would only match a domain whose IP is also in the ip list (see buildGeoRouting).
+// list would only match a domain whose IP is also in the ip list (see buildDPIRouting).
 func ParseRouteSpec(spec string) (domains []string, ips []string) {
 	for entry := range strings.SplitSeq(spec, ",") {
 		entry = strings.TrimSpace(entry)
@@ -67,7 +67,7 @@ func ParseRouteSpec(spec string) (domains []string, ips []string) {
 	return domains, ips
 }
 
-// Tags for the -dpi-socks route. Like "bypass-out" below, the outbound tag must not start with
+// Tags for the -dpi-socks route. Like "bypass-out" (see geoRoutingTags), the outbound tag must not start with
 // "direct", "local" or "proxy" (balancer selectors match by prefix). The rules carry a ruleTag
 // so WatchDPIRoute can drop them from the live router while the DPI path is unreachable.
 const (
@@ -75,13 +75,12 @@ const (
 	dpiRuleTag     = "dpi-route"
 	dpiQUICRuleTag = "dpi-route-quic"
 	// Xray rejects a repeated non-empty ruleTag, so the ip half of a rule split by
-	// buildGeoRouting gets its own tag.
+	// buildDPIRouting gets its own tag.
 	dpiIPRuleTag     = "dpi-route-ip"
 	dpiQUICIPRuleTag = "dpi-route-quic-ip"
 )
 
-// isDPIRuleTag reports whether tag belongs to a DPI rule: one of -route-dpi or of a -routing "dpi"
-// rule (see dpiRouteTagPrefix).
+// isDPIRuleTag reports whether tag belongs to a DPI rule (see dpiRouteTagPrefix).
 func isDPIRuleTag(tag string) bool {
 	return tag == dpiRuleTag || strings.HasPrefix(tag, dpiRouteTagPrefix)
 }
@@ -91,31 +90,16 @@ func isDPIRuleTag(tag string) bool {
 const DefaultRouteDPI = "domain:youtube.com,domain:youtu.be,domain:googlevideo.com,domain:ytimg.com,domain:ggpht.com,domain:youtube-nocookie.com,domain:youtubei.googleapis.com," +
 	"domain:discord.com,domain:discord.gg,domain:discord.media,domain:discordapp.com,domain:discordapp.net,domain:discordcdn.com,domain:discord.co,domain:discord.dev,domain:discord.gift,domain:discord.new,domain:discordstatus.com,domain:dis.gd"
 
-// buildGeoRouting builds the optional freedom ("bypass-out") and blackhole ("block-out") outbounds
-// plus their routing rules for -route-direct/-route-block, and with dpiSocks set, the SOCKS5
-// outbound ("dpi-out") and rules for -route-dpi. Block rules are returned first so a blocked entry
-// wins even when it also falls under a broader routed category, then the DPI rules (UDP 443 to
-// block-out, so QUIC can't slip past the DPI bypass and clients fall back to TCP, then the rest to
-// dpi-out), then direct rules. The returned domainStrategy is "IPIfNonMatch" if any "ip" rule was
-// produced (domains are only resolved to IP for geoip matching when that's needed), otherwise "AsIs".
-//
-// Entries of one list are alternatives (OR), but Xray ANDs the conditions inside a single rule: one
-// rule with both "domain" and "ip" would only match a sniffed domain whose IP is also in the ip list,
-// and never a bare-IP connection. So each list becomes up to two rules with the same outboundTag, one
-// with only "domain" and one with only "ip" (an empty half is omitted).
+// geoRoutingTags names the outbounds the routing rules go to: block for "block" rules and the QUIC
+// copies of DPI rules, dpi for DPI rules, bypass for "direct" rules.
 //
 // The freedom outbound is deliberately NOT tagged "direct-out": Xray's balancer selector
 // matching is prefix-based (strings.HasPrefix, see app/proxyman/outbound.Manager.Select), so a
 // dual-route balancer selecting on "direct" (the dual route's "direct" outbound) would also match
 // "direct-out" and fold this unencrypted, untunneled freedom outbound into its candidate pool.
 // Since a raw connection almost always pings faster than one through the tunnel, leastping would
-// then route ALL general traffic (not just -route-direct's own explicit rule) through it —
-// silently bypassing the tunnel entirely. "bypass-out" shares no prefix with "direct"/"local".
-func buildGeoRouting(routeDirect, routeBlock, dpiSocks, routeDPI string) (outbounds []any, rules []any, domainStrategy string) {
-	return buildGeoRoutingTagged(defaultGeoTags, routeDirect, routeBlock, dpiSocks, routeDPI)
-}
-
-// geoRoutingTags names the outbounds buildGeoRoutingTagged creates.
+// then route ALL general traffic (not just the "direct" rules) through it — silently bypassing the
+// tunnel entirely. "bypass-out" shares no prefix with "direct"/"local".
 type geoRoutingTags struct {
 	block, dpi, bypass string
 }
@@ -123,76 +107,37 @@ type geoRoutingTags struct {
 // defaultGeoTags are the outbound tags of the link/WireGuard/SOCKS5 modes.
 var defaultGeoTags = geoRoutingTags{block: "block-out", dpi: dpiOutboundTag, bypass: "bypass-out"}
 
-// buildGeoRoutingTagged is buildGeoRouting with the outbound tags taken from tags.
-func buildGeoRoutingTagged(tags geoRoutingTags, routeDirect, routeBlock, dpiSocks, routeDPI string) (outbounds []any, rules []any, domainStrategy string) {
-	domainStrategy = "AsIs"
-	// match returns the domain rule and the ip rule for spec; either is nil when it has no entries.
-	match := func(spec string) (domainRule, ipRule map[string]any) {
-		domains, ips := ParseRouteSpec(spec)
-		if len(domains) > 0 {
-			domainRule = map[string]any{"type": "field", "domain": domains}
+// buildDPIRouting builds the -route-dpi rules and outbounds added to a -xray-json config: the
+// blackhole (tags.block) and SOCKS5 (tags.dpi, to dpiSocks) outbounds, and first rules that send
+// UDP 443 of the entries to tags.block, so QUIC can't slip past the DPI bypass and clients fall back
+// to TCP, then the rules that send the rest to tags.dpi. Nothing if routeDPI has no entries.
+//
+// Entries of the list are alternatives (OR), but Xray ANDs the conditions inside a single rule: one
+// rule with both "domain" and "ip" would only match a sniffed domain whose IP is also in the ip list,
+// and never a bare-IP connection. So the list becomes up to two rules of each kind, one with only
+// "domain" and one with only "ip" (an empty half is omitted); the ip halves carry their own ruleTags.
+func buildDPIRouting(tags geoRoutingTags, dpiSocks, routeDPI string) (outbounds []any, rules []any) {
+	domains, ips := ParseRouteSpec(routeDPI)
+	var quics, plains []any
+	for _, half := range []struct {
+		key          string
+		values       []string
+		tag, quicTag string
+	}{{"domain", domains, dpiRuleTag, dpiQUICRuleTag}, {"ip", ips, dpiIPRuleTag, dpiQUICIPRuleTag}} {
+		if len(half.values) == 0 {
+			continue
 		}
-		if len(ips) > 0 {
-			ipRule = map[string]any{"type": "field", "ip": ips}
-			// Domains only need resolving to check them against an "ip" rule, so only
-			// switch away from the AsIs default when a rule actually has one.
-			domainStrategy = "IPIfNonMatch"
-		}
-		return domainRule, ipRule
+		quics = append(quics, map[string]any{"type": "field", half.key: slices.Clone(half.values),
+			"network": "udp", "port": 443, "outboundTag": tags.block, "ruleTag": half.quicTag})
+		plains = append(plains, map[string]any{"type": "field", half.key: half.values,
+			"outboundTag": tags.dpi, "ruleTag": half.tag})
 	}
-	simple := func(tag, protocol string) map[string]any {
-		return map[string]any{"tag": tag, "protocol": protocol, "settings": map[string]any{}}
+	if len(plains) == 0 {
+		return nil, nil
 	}
-
-	hasBlockOut := false
-	if d, ip := match(routeBlock); d != nil || ip != nil {
-		for _, rule := range []map[string]any{d, ip} {
-			if rule != nil {
-				rule["outboundTag"] = tags.block
-				rules = append(rules, rule)
-			}
-		}
-		outbounds = append(outbounds, simple(tags.block, "blackhole"))
-		hasBlockOut = true
+	outbounds = []any{
+		map[string]any{"tag": tags.block, "protocol": "blackhole", "settings": map[string]any{}},
+		buildSocks5Outbound(tags.dpi, dpiSocks, "", ""),
 	}
-	if dpiSocks != "" {
-		if d, ip := match(routeDPI); d != nil || ip != nil {
-			// QUIC rules first, then the rest; the ip halves carry their own ruleTags.
-			var quics, plains []map[string]any
-			for _, half := range []struct {
-				rule         map[string]any
-				tag, quicTag string
-			}{{d, dpiRuleTag, dpiQUICRuleTag}, {ip, dpiIPRuleTag, dpiQUICIPRuleTag}} {
-				if half.rule == nil {
-					continue
-				}
-				quic := maps.Clone(half.rule)
-				quic["network"] = "udp"
-				quic["port"] = 443
-				quic["outboundTag"] = tags.block
-				quic["ruleTag"] = half.quicTag
-				half.rule["outboundTag"] = tags.dpi
-				half.rule["ruleTag"] = half.tag
-				quics = append(quics, quic)
-				plains = append(plains, half.rule)
-			}
-			for _, r := range append(quics, plains...) {
-				rules = append(rules, r)
-			}
-			if !hasBlockOut {
-				outbounds = append(outbounds, simple(tags.block, "blackhole"))
-			}
-			outbounds = append(outbounds, buildSocks5Outbound(tags.dpi, dpiSocks, "", ""))
-		}
-	}
-	if d, ip := match(routeDirect); d != nil || ip != nil {
-		for _, rule := range []map[string]any{d, ip} {
-			if rule != nil {
-				rule["outboundTag"] = tags.bypass
-				rules = append(rules, rule)
-			}
-		}
-		outbounds = append(outbounds, simple(tags.bypass, "freedom"))
-	}
-	return outbounds, rules, domainStrategy
+	return outbounds, append(quics, plains...)
 }

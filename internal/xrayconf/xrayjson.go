@@ -32,7 +32,7 @@ const (
 	xjDPIOutTag   = "wt-dpi-out"
 )
 
-var xrayJSONGeoTags = geoRoutingTags{block: xjBlockOutTag, dpi: xjDPIOutTag, bypass: "wt-bypass-out"}
+var xrayJSONGeoTags = geoRoutingTags{block: xjBlockOutTag, dpi: xjDPIOutTag}
 
 // xrayJSONSections are the top-level sections kept from the config, spelled as Xray spells them.
 var xrayJSONSections = []string{"log", "routing", "dns", "inbounds", "outbounds", "policy", "stats", "fakeDns", "observatory", "burstObservatory", "version"}
@@ -367,7 +367,7 @@ func PrepareXrayJSONConfig(raw []byte, opts XrayJSONOptions) (*XrayJSONResult, e
 	if opts.DPISocks != "" {
 		// The config's domainStrategy stays: -route-dpi's ip entries then only match
 		// connections to a literal IP unless the config resolves domains itself.
-		dpiOutbounds, dpiRules, _ := buildGeoRoutingTagged(xrayJSONGeoTags, "", "", opts.DPISocks, opts.RouteDPI)
+		dpiOutbounds, dpiRules := buildDPIRouting(xrayJSONGeoTags, opts.DPISocks, opts.RouteDPI)
 		ourOutbounds = append(ourOutbounds, dpiOutbounds...)
 		ourRules = append(ourRules, dpiRules...)
 	}

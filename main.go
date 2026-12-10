@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -146,12 +147,10 @@ func main() {
 	statsSocket := flag.String("stats-socket", "", "Abstract Unix socket name for stats/status/check (Android/Linux only, e.g. vless-client)")
 	proxyUser := flag.String("proxy-user", "", "SOCKS5/HTTP proxy username (optional)")
 	proxyPass := flag.String("proxy-pass", "", "SOCKS5/HTTP proxy password (optional)")
-	assetsPath := flag.String("assets-path", "", "Directory containing geoip.dat/geosite.dat, required for geosite:/geoip: entries in -route-direct/-route-block (sets XRAY_LOCATION_ASSET)")
-	routeDirect := flag.String("route-direct", "", "Comma-separated match entries (geosite:name, geoip:name, plain domain, or CIDR) routed directly, bypassing the tunnel")
-	routeBlock := flag.String("route-block", "", "Comma-separated match entries (geosite:name, geoip:name, plain domain, or CIDR) that are blocked entirely")
+	assetsPath := flag.String("assets-path", "", "Directory containing geoip.dat/geosite.dat, required for geosite:/geoip: entries in -routing and -route-dpi (sets XRAY_LOCATION_ASSET)")
 	dpiSocks := flag.String("dpi-socks", "", "Local SOCKS5 DPI-bypass proxy host:port (e.g. ByeDPI) that -route-dpi traffic is sent through while it can reach -dpi-check; otherwise that traffic goes through the tunnel. Empty = off")
-	routeDPI := flag.String("route-dpi", "", "Comma-separated match entries (same syntax as -route-direct) sent through -dpi-socks; empty = built-in YouTube and Discord domain list")
-	routingPath := flag.String("routing", "", `Path to a JSON file of ordered routing rules ({"default":"proxy"|"direct","rules":[{"action":"proxy"|"direct"|"block"|"dpi","domain":[...],"ip":[...],"port":"443","network":"udp","protocol":["bittorrent"]}]}), first match wins; replaces -route-direct/-route-block/-route-dpi`)
+	routeDPI := flag.String("route-dpi", "", "Comma-separated match entries (geosite:name, geoip:name, plain domain, or CIDR) sent through -dpi-socks; empty = built-in YouTube and Discord domain list")
+	routingPath := flag.String("routing", "", `Path to a JSON file of ordered routing rules ({"default":"proxy"|"direct","rules":[{"action":"proxy"|"direct"|"block"|"dpi","domain":[...],"ip":[...],"port":"443","network":"udp","protocol":["bittorrent"]}]}), first match wins; replaces -route-dpi`)
 	dpiCheck := flag.String("dpi-check", "https://www.youtube.com/generate_204", "URL fetched through -dpi-socks to tell whether the DPI-bypass path works; must be a site outside mobile whitelists")
 	dpiCheckInterval := flag.Int("dpi-check-interval", 30, "Seconds between -dpi-check probes")
 	fakeDNS := flag.Bool("fakedns", false, "Serve synthetic IPs for DNS lookups instead of resolving for real, recovering the domain via sniffing for routing (useful for apps/protocols that resolve via IP before connecting)")
@@ -242,7 +241,7 @@ func main() {
 		return
 	}
 
-	routingCfg, routingNotes, err := loadRoutingFlag(*routingPath, *xrayJSON != "", *routeDirect, *routeBlock, *routeDPI)
+	routingCfg, routingNotes, err := loadRoutingFlag(*routingPath, *xrayJSON != "", *routeDPI)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -276,8 +275,6 @@ func main() {
 		}
 		// The config's own routing, transport, DNS and balancers take their place.
 		for _, name := range xrayJSONIgnored([]namedFlag{
-			{"-route-direct", *routeDirect != ""},
-			{"-route-block", *routeBlock != ""},
 			{"-fragment", fragmentMask != nil},
 			{"-noise", noiseMask != nil},
 			{"-server-resolve-doh", resolve != nil},
@@ -324,7 +321,7 @@ func main() {
 	} else if routingCfg != nil && len(routingCfg.DPIRules()) > 0 {
 		log.Println(`warning: the -routing file's "dpi" rules have no effect without -dpi-socks and are skipped`)
 	}
-	route := xrayconf.RouteSpec{Direct: *routeDirect, Block: *routeBlock, DPISocks: dpiSocksAddr, DPI: routeDPIList, File: routingCfg}
+	route := xrayconf.RouteSpec{DPISocks: dpiSocksAddr, DPI: routeDPIList, File: routingCfg}
 
 	var parsedLocalSocks5, localSocks5User, localSocks5Pass string
 	if *localSocks5 != "" {
@@ -664,30 +661,15 @@ func main() {
 	log.Println("Xray stopped")
 }
 
-// routingConflicts returns the -route-* flags given together with -routing, which replaces them.
-func routingConflicts(routeDirect, routeBlock, routeDPI string) []string {
-	var names []string
-	for _, f := range []namedFlag{
-		{"-route-direct", routeDirect != ""},
-		{"-route-block", routeBlock != ""},
-		{"-route-dpi", routeDPI != ""},
-	} {
-		if f.set {
-			names = append(names, f.name)
-		}
-	}
-	return names
-}
-
 // loadRoutingFlag checks -routing against the flags it replaces and loads it. It returns nil
 // without -routing, and with -xray-json, which ignores it (the file isn't read then), and the
 // lines to log.
-func loadRoutingFlag(path string, xrayJSON bool, routeDirect, routeBlock, routeDPI string) (*xrayconf.RoutingConfig, []string, error) {
+func loadRoutingFlag(path string, xrayJSON bool, routeDPI string) (*xrayconf.RoutingConfig, []string, error) {
 	if path == "" {
 		return nil, nil, nil
 	}
-	if names := routingConflicts(routeDirect, routeBlock, routeDPI); len(names) > 0 {
-		return nil, nil, fmt.Errorf("-routing replaces -route-direct/-route-block/-route-dpi: remove %s (or move its entries into the -routing file)", strings.Join(names, ", "))
+	if routeDPI != "" {
+		return nil, nil, errors.New("-routing replaces -route-dpi: remove -route-dpi (or move its entries into the -routing file)")
 	}
 	if xrayJSON {
 		return nil, []string{"warning: -routing is ignored with -xray-json (the config brings its own)"}, nil

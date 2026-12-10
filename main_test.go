@@ -40,35 +40,32 @@ func TestLoadRoutingFlag(t *testing.T) {
 	bad := filepath.Join(dir, "bad.json")
 	os.WriteFile(bad, []byte(`{"rules": [{"name": "X", "action": "block"}]}`), 0o644)
 
-	if c, notes, err := loadRoutingFlag("", false, "geosite:ru", "", ""); c != nil || notes != nil || err != nil {
+	if c, notes, err := loadRoutingFlag("", false, "domain:youtube.com"); c != nil || notes != nil || err != nil {
 		t.Errorf("without -routing: %v %v %v", c, notes, err)
 	}
-	c, notes, err := loadRoutingFlag(good, false, "", "", "")
+	c, notes, err := loadRoutingFlag(good, false, "")
 	if err != nil || c == nil || len(c.Rules) != 4 {
 		t.Fatalf("good file: %v %v", c, err)
 	}
 	if len(notes) != 1 || !strings.Contains(notes[0], "4 rules") {
 		t.Errorf("notes %v", notes)
 	}
-	for _, flags := range [][3]string{{"geosite:ru", "", ""}, {"", "x.com", ""}, {"", "", "domain:youtube.com"}} {
-		_, _, err := loadRoutingFlag(good, false, flags[0], flags[1], flags[2])
-		if err == nil || !strings.Contains(err.Error(), "-routing replaces -route-direct/-route-block/-route-dpi") {
-			t.Errorf("%v: %v", flags, err)
-		}
+	if _, _, err := loadRoutingFlag(good, false, "domain:youtube.com"); err == nil || !strings.Contains(err.Error(), "-routing replaces -route-dpi: remove -route-dpi") {
+		t.Errorf("-route-dpi with -routing: %v", err)
 	}
 	// The same with -xray-json.
-	if _, _, err := loadRoutingFlag(good, true, "", "", "x"); err == nil {
+	if _, _, err := loadRoutingFlag(good, true, "x"); err == nil {
 		t.Error("-route-dpi with -routing and -xray-json: no error")
 	}
 	// -xray-json ignores it without reading the file.
-	c, notes, err = loadRoutingFlag(filepath.Join(dir, "missing.json"), true, "", "", "")
+	c, notes, err = loadRoutingFlag(filepath.Join(dir, "missing.json"), true, "")
 	if err != nil || c != nil || len(notes) != 1 || !strings.Contains(notes[0], "-routing is ignored with -xray-json") {
 		t.Errorf("-xray-json: %v %v %v", c, notes, err)
 	}
-	if _, _, err := loadRoutingFlag(bad, false, "", "", ""); err == nil || !strings.Contains(err.Error(), bad) || !strings.Contains(err.Error(), `rule 1 ("X")`) {
+	if _, _, err := loadRoutingFlag(bad, false, ""); err == nil || !strings.Contains(err.Error(), bad) || !strings.Contains(err.Error(), `rule 1 ("X")`) {
 		t.Errorf("bad file: %v", err)
 	}
-	if _, _, err := loadRoutingFlag(filepath.Join(dir, "missing.json"), false, "", "", ""); err == nil {
+	if _, _, err := loadRoutingFlag(filepath.Join(dir, "missing.json"), false, ""); err == nil {
 		t.Error("missing file: no error")
 	}
 

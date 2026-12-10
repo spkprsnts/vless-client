@@ -705,7 +705,7 @@ func TestRoutingGeoFilterRemovesEmptiedRules(t *testing.T) {
 	}
 }
 
-// The DPI switch still handles the -route-dpi rules (fixed tags under the same prefix).
+// The DPI switch handles the -route-dpi rules: rule 1 of the implicit RoutingConfig.
 func TestRouteDPIFlagSwitchEveryMode(t *testing.T) {
 	for _, mode := range routingModes() {
 		raw := mode.build(t, RouteSpec{DPISocks: "127.0.0.1:1082", DPI: "domain:youtube.com,1.2.3.4"})
@@ -716,7 +716,7 @@ func TestRouteDPIFlagSwitchEveryMode(t *testing.T) {
 				tags = append(tags, r.RuleTag)
 			}
 		}
-		if want := []string{dpiQUICRuleTag, dpiQUICIPRuleTag, dpiRuleTag, dpiIPRuleTag}; !reflect.DeepEqual(tags, want) {
+		if want := []string{"dpi-route-1-quic", "dpi-route-1-ip-quic", "dpi-route-1", "dpi-route-1-ip"}; !reflect.DeepEqual(tags, want) {
 			t.Errorf("%s: DPI rules %v, want %v", mode.name, tags, want)
 		}
 		if len(on.Rule)-len(off.Rule) != 4 {

@@ -16,12 +16,13 @@ import (
 )
 
 // -routing: ordered routing rules from a JSON file, the counterpart of a rule list in v2rayNG or
-// NekoBox. It replaces -route-direct/-route-block/-route-dpi, which keep working as they are.
+// NekoBox. It replaces -route-dpi; without a file, -route-dpi becomes a one-rule RoutingConfig
+// (routeDPIConfig), so every generated config's routing is built here.
 //
 // The rules go, in file order, between the DNS hijack rule (dnsHijack) and the final rule, which
 // sends whatever no rule matched to "default". Conditions of a rule are ANDed, the values of one
-// condition ORed, except that "domain" and "ip" together mean "domain OR ip", like the -route-*
-// lists: such a rule becomes two Xray rules with the same action, one with only "domain" and one
+// condition ORed, except that "domain" and "ip" together mean "domain OR ip", like the -route-dpi
+// list: such a rule becomes two Xray rules with the same action, one with only "domain" and one
 // with only "ip", in that order, both with the rule's port/network/protocol.
 
 // Rule actions.
@@ -39,10 +40,10 @@ const (
 // It is not an inbound's tag, so the DNS hijack rule (socks-in only) still doesn't catch them.
 const routingDNSTag = "dns-query"
 
-// dpiRouteTagPrefix starts the ruleTag of every rule WatchDPIRoute switches: the -route-dpi ones
-// (dpi-route, dpi-route-ip, dpi-route-quic, dpi-route-quic-ip) and the -routing "dpi" ones
-// (dpi-route-<n>, dpi-route-<n>-ip, dpi-route-<n>-quic, dpi-route-<n>-ip-quic, n being the rule's
-// number in the file).
+// dpiRouteTagPrefix starts the ruleTag of every rule WatchDPIRoute switches: the "dpi" rules of a
+// generated config (dpi-route-<n>, dpi-route-<n>-ip, dpi-route-<n>-quic, dpi-route-<n>-ip-quic, n
+// being the rule's number in the -routing file, 1 for -route-dpi) and the -route-dpi ones added to
+// a -xray-json config (dpi-route, dpi-route-ip, dpi-route-quic, dpi-route-quic-ip).
 const dpiRouteTagPrefix = dpiRuleTag + "-"
 
 // RoutingConfig is a validated -routing file.
@@ -470,11 +471,11 @@ func canonicalNetwork(s string) (string, error) {
 	return "udp", nil
 }
 
-// RouteSpec is what a generated config's routing is built from: the -route-* flags, or a -routing
-// file (file set; the -route-* fields are then empty). dpiSocks is -dpi-socks, empty when off.
+// RouteSpec is what a generated config's routing is built from: a -routing file, or without one
+// -route-dpi (DPI). DPISocks is -dpi-socks, empty when off.
 type RouteSpec struct {
-	Direct, Block, DPISocks, DPI string
-	File                         *RoutingConfig
+	DPISocks, DPI string
+	File          *RoutingConfig
 }
 
 // builtRouting is the routing of a generated config, apart from the DNS hijack rule.
@@ -489,16 +490,23 @@ type builtRouting struct {
 // build builds the routing of s. proxy is where the tunnel's traffic goes: {"outboundTag":
 // "proxy"}, or {"balancerTag": "balancer"} with a dual route.
 func (s RouteSpec) build(proxy map[string]any) builtRouting {
-	if s.File != nil {
-		return buildRoutingFile(s.File, defaultGeoTags, proxy, s.DPISocks)
+	c := s.File
+	if c == nil {
+		c = routeDPIConfig(s.DPISocks, s.DPI)
 	}
-	outbounds, rules, domainStrategy := buildGeoRouting(s.Direct, s.Block, s.DPISocks, s.DPI)
-	return builtRouting{
-		outbounds:      outbounds,
-		rules:          rules,
-		final:          withTarget(map[string]any{"type": "field", "network": "tcp,udp"}, proxy),
-		domainStrategy: domainStrategy,
+	return buildRoutingFile(c, defaultGeoTags, proxy, s.DPISocks)
+}
+
+// routeDPIConfig is the RoutingConfig of -route-dpi without a -routing file: "default": "proxy"
+// and, with -dpi-socks set, one "dpi" rule with the entries of routeDPI (empty: the built-in
+// DefaultRouteDPI, like a "dpi" rule without conditions).
+func routeDPIConfig(dpiSocks, routeDPI string) *RoutingConfig {
+	c := &RoutingConfig{}
+	if dpiSocks != "" {
+		domain, ip := ParseRouteSpec(routeDPI)
+		c.Rules = []routeRule{{num: 1, action: routeActionDPI, domain: domain, ip: ip}}
 	}
+	return c
 }
 
 // withTarget copies target's outboundTag/balancerTag into rule and returns rule.
@@ -512,7 +520,7 @@ func withTarget(rule, target map[string]any) map[string]any {
 //     (see routingDNSTag), and the final rule goes to tags.bypass instead of proxy;
 //   - each rule in order, split into its domain half and ip half (see the top of this file);
 //   - "dpi" rules only with dpiSocks set. Each half is preceded by a copy limited to UDP 443 that
-//     goes to tags.block, so QUIC can't slip past the DPI bypass (as with -route-dpi), and all of
+//     goes to tags.block, so QUIC can't slip past the DPI bypass, and all of
 //     them carry ruleTags starting with dpiRouteTagPrefix so WatchDPIRoute can switch them. A "dpi"
 //     rule without conditions takes the built-in DefaultRouteDPI domains.
 //
